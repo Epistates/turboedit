@@ -13,13 +13,15 @@ use crate::response::StandardResponse;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-use turboedit_core::{compute_hash, Error};
+use turboedit_core::{Error, compute_hash};
 
 /// Protocol result type for MCP compatibility
 pub type ProtocolResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Helper to convert StandardResponse to ProtocolResult
-fn wrap_response<T: serde::Serialize>(response: StandardResponse<T>) -> ProtocolResult<serde_json::Value> {
+fn wrap_response<T: serde::Serialize>(
+    response: StandardResponse<T>,
+) -> ProtocolResult<serde_json::Value> {
     Ok(serde_json::to_value(response)?)
 }
 
@@ -67,24 +69,31 @@ impl McpTools {
         match self.tools.read_file(&path).await {
             Ok(content) => {
                 let hash = compute_hash(&content);
-                wrap_response(StandardResponse::success(
-                    "read_file",
-                    serde_json::json!({
-                        "path": path,
-                        "content": content,
-                        "hash": hash,
-                        "line_count": content.lines().count(),
-                        "char_count": content.chars().count()
-                    }),
-                    start,
-                ).with_next_steps(vec!["edit_file".to_string()]))
+                wrap_response(
+                    StandardResponse::success(
+                        "read_file",
+                        serde_json::json!({
+                            "path": path,
+                            "content": content,
+                            "hash": hash,
+                            "line_count": content.lines().count(),
+                            "char_count": content.chars().count()
+                        }),
+                        start,
+                    )
+                    .with_next_steps(vec!["edit_file".to_string()]),
+                )
             }
             Err(e) => Err(protocol_err(e)),
         }
     }
 
     /// Write file with automatic directory creation
-    pub async fn write_file(&self, path: String, content: String) -> ProtocolResult<serde_json::Value> {
+    pub async fn write_file(
+        &self,
+        path: String,
+        content: String,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.write_file(&path, &content).await {
             Ok(_) => {
@@ -112,7 +121,11 @@ impl McpTools {
         dry_run: bool,
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
-        match self.tools.edit_file(&path, &edits, expected_hash.as_deref(), dry_run).await {
+        match self
+            .tools
+            .edit_file(&path, &edits, expected_hash.as_deref(), dry_run)
+            .await
+        {
             Ok(result) => {
                 let mut response = StandardResponse::success(
                     "edit_file",
@@ -253,14 +266,21 @@ impl McpTools {
     // ==================== History & Snapshots ====================
 
     /// Create a snapshot for rollback
-    pub async fn snapshot(&self, path: String, message: Option<String>) -> ProtocolResult<serde_json::Value> {
+    pub async fn snapshot(
+        &self,
+        path: String,
+        message: Option<String>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.snapshot(&path, message).await {
-            Ok(hash) => wrap_response(StandardResponse::success(
-                "snapshot",
-                serde_json::json!({"path": path, "hash": hash}),
-                start,
-            ).with_next_steps(vec!["rollback".to_string(), "list_snapshots".to_string()])),
+            Ok(hash) => wrap_response(
+                StandardResponse::success(
+                    "snapshot",
+                    serde_json::json!({"path": path, "hash": hash}),
+                    start,
+                )
+                .with_next_steps(vec!["rollback".to_string(), "list_snapshots".to_string()]),
+            ),
             Err(e) => Err(protocol_err(e)),
         }
     }
@@ -307,7 +327,11 @@ impl McpTools {
     // ==================== Search Operations ====================
 
     /// Search for pattern in a single file
-    pub async fn find_in_file(&self, path: String, pattern: String) -> ProtocolResult<serde_json::Value> {
+    pub async fn find_in_file(
+        &self,
+        path: String,
+        pattern: String,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.find_in_file(&path, &pattern).await {
             Ok(results) => wrap_response(StandardResponse::success(
@@ -320,10 +344,20 @@ impl McpTools {
     }
 
     /// Search for pattern in files
-    pub async fn find_in_files(&self, pattern: String, directory: Option<String>, glob_pattern: Option<String>, max_depth: Option<usize>) -> ProtocolResult<serde_json::Value> {
+    pub async fn find_in_files(
+        &self,
+        pattern: String,
+        directory: Option<String>,
+        glob_pattern: Option<String>,
+        max_depth: Option<usize>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         let dir = directory.as_deref().unwrap_or(".");
-        match self.tools.find_in_files(&pattern, dir, glob_pattern, max_depth).await {
+        match self
+            .tools
+            .find_in_files(&pattern, dir, glob_pattern, max_depth)
+            .await
+        {
             Ok(results) => wrap_response(StandardResponse::success(
                 "find_in_files",
                 serde_json::json!({"pattern": pattern, "matches": serde_json::to_value(&results).unwrap(), "count": results.len()}),
@@ -336,7 +370,11 @@ impl McpTools {
     // ==================== Diff & Patch Operations ====================
 
     /// Create a diff between two files
-    pub async fn diff_files(&self, path1: String, path2: String) -> ProtocolResult<serde_json::Value> {
+    pub async fn diff_files(
+        &self,
+        path1: String,
+        path2: String,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.diff_files(&path1, &path2).await {
             Ok(diff) => wrap_response(StandardResponse::success(
@@ -349,7 +387,12 @@ impl McpTools {
     }
 
     /// Diff between two versions of a file
-    pub async fn diff_versions(&self, path: String, hash1: String, hash2: String) -> ProtocolResult<serde_json::Value> {
+    pub async fn diff_versions(
+        &self,
+        path: String,
+        hash1: String,
+        hash2: String,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.diff_versions(&path, &hash1, &hash2).await {
             Ok(diff) => wrap_response(StandardResponse::success(
@@ -362,7 +405,11 @@ impl McpTools {
     }
 
     /// Create a unified diff patch
-    pub async fn create_patch(&self, path: String, new_content: String) -> ProtocolResult<serde_json::Value> {
+    pub async fn create_patch(
+        &self,
+        path: String,
+        new_content: String,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.create_patch(&path, &new_content).await {
             Ok(patch) => wrap_response(StandardResponse::success(
@@ -375,7 +422,11 @@ impl McpTools {
     }
 
     /// Apply a unified diff patch
-    pub async fn apply_patch(&self, path: String, patch: String) -> ProtocolResult<serde_json::Value> {
+    pub async fn apply_patch(
+        &self,
+        path: String,
+        patch: String,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.apply_patch(&path, &patch).await {
             Ok(result) => wrap_response(StandardResponse::success(
@@ -388,9 +439,18 @@ impl McpTools {
     }
 
     /// Three-way merge
-    pub async fn merge_file(&self, path: String, base_hash: String, their_content: String) -> ProtocolResult<serde_json::Value> {
+    pub async fn merge_file(
+        &self,
+        path: String,
+        base_hash: String,
+        their_content: String,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
-        match self.tools.merge_file(&path, &base_hash, &their_content).await {
+        match self
+            .tools
+            .merge_file(&path, &base_hash, &their_content)
+            .await
+        {
             Ok(result) => wrap_response(StandardResponse::success(
                 "merge_file",
                 serde_json::to_value(&result).unwrap(),
@@ -401,9 +461,17 @@ impl McpTools {
     }
 
     /// List files matching pattern
-    pub async fn list_files(&self, pattern: Option<String>, options: Option<ListFilesOptions>) -> ProtocolResult<serde_json::Value> {
+    pub async fn list_files(
+        &self,
+        pattern: Option<String>,
+        options: Option<ListFilesOptions>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
-        match self.tools.list_files_recursive(pattern.clone(), options).await {
+        match self
+            .tools
+            .list_files_recursive(pattern.clone(), options)
+            .await
+        {
             Ok(files) => wrap_response(StandardResponse::success(
                 "list_files",
                 serde_json::json!({"pattern": pattern, "files": files, "count": files.len()}),
@@ -421,7 +489,11 @@ impl McpTools {
         options: Option<FindAndReplaceOptions>,
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
-        match self.tools.find_and_replace(pattern, replacement, options).await {
+        match self
+            .tools
+            .find_and_replace(pattern, replacement, options)
+            .await
+        {
             Ok(result) => wrap_response(StandardResponse::success(
                 "find_and_replace",
                 serde_json::to_value(&result).unwrap(),
@@ -447,7 +519,10 @@ impl McpTools {
     }
 
     /// Edit multiple files
-    pub async fn batch_edit(&self, operations: Vec<BatchEditOp>) -> ProtocolResult<serde_json::Value> {
+    pub async fn batch_edit(
+        &self,
+        operations: Vec<BatchEditOp>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.batch_edit(operations).await {
             Ok(result) => wrap_response(StandardResponse::success(
@@ -475,7 +550,11 @@ impl McpTools {
     }
 
     /// Get directory tree
-    pub async fn tree(&self, path: String, depth: Option<usize>) -> ProtocolResult<serde_json::Value> {
+    pub async fn tree(
+        &self,
+        path: String,
+        depth: Option<usize>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.tree(&path, depth).await {
             Ok(tree) => wrap_response(StandardResponse::success(
@@ -512,20 +591,26 @@ impl McpTools {
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.create_workspace_snapshot(message, filters).await {
-            Ok(snapshot) => wrap_response(StandardResponse::success(
-                "create_workspace_snapshot",
-                serde_json::to_value(&snapshot).unwrap(),
-                start,
-            ).with_next_steps(vec![
-                "restore_workspace_snapshot".to_string(),
-                "list_workspace_snapshots".to_string(),
-            ])),
+            Ok(snapshot) => wrap_response(
+                StandardResponse::success(
+                    "create_workspace_snapshot",
+                    serde_json::to_value(&snapshot).unwrap(),
+                    start,
+                )
+                .with_next_steps(vec![
+                    "restore_workspace_snapshot".to_string(),
+                    "list_workspace_snapshots".to_string(),
+                ]),
+            ),
             Err(e) => Err(protocol_err(e)),
         }
     }
 
     /// Restore workspace snapshot
-    pub async fn restore_workspace_snapshot(&self, workspace_hash: String) -> ProtocolResult<serde_json::Value> {
+    pub async fn restore_workspace_snapshot(
+        &self,
+        workspace_hash: String,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.restore_workspace_snapshot(workspace_hash).await {
             Ok(result) => wrap_response(StandardResponse::success(
@@ -568,7 +653,11 @@ impl McpTools {
     // ==================== JSON Operations ====================
 
     /// Get JSON value at path
-    pub async fn json_get(&self, path: String, json_path: String) -> ProtocolResult<serde_json::Value> {
+    pub async fn json_get(
+        &self,
+        path: String,
+        json_path: String,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.json_get(path, json_path).await {
             Ok(result) => wrap_response(StandardResponse::success(
@@ -581,7 +670,12 @@ impl McpTools {
     }
 
     /// Set JSON value at path
-    pub async fn json_set(&self, path: String, json_path: String, value: serde_json::Value) -> ProtocolResult<serde_json::Value> {
+    pub async fn json_set(
+        &self,
+        path: String,
+        json_path: String,
+        value: serde_json::Value,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.json_set(path, json_path, value).await {
             Ok(result) => wrap_response(StandardResponse::success(
@@ -594,7 +688,11 @@ impl McpTools {
     }
 
     /// Merge JSON values
-    pub async fn json_merge(&self, path: String, updates: serde_json::Value) -> ProtocolResult<serde_json::Value> {
+    pub async fn json_merge(
+        &self,
+        path: String,
+        updates: serde_json::Value,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.json_merge(path, updates).await {
             Ok(result) => wrap_response(StandardResponse::success(
@@ -609,7 +707,12 @@ impl McpTools {
     // ==================== Bulk Operations ====================
 
     /// Bulk move files
-    pub async fn bulk_move(&self, pattern: String, destination: String, options: Option<BulkOperationOptions>) -> ProtocolResult<serde_json::Value> {
+    pub async fn bulk_move(
+        &self,
+        pattern: String,
+        destination: String,
+        options: Option<BulkOperationOptions>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.bulk_move(pattern, destination, options).await {
             Ok(result) => wrap_response(StandardResponse::success(
@@ -622,7 +725,11 @@ impl McpTools {
     }
 
     /// Bulk delete files
-    pub async fn bulk_delete(&self, pattern: String, options: Option<BulkOperationOptions>) -> ProtocolResult<serde_json::Value> {
+    pub async fn bulk_delete(
+        &self,
+        pattern: String,
+        options: Option<BulkOperationOptions>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.bulk_delete(pattern, options).await {
             Ok(result) => wrap_response(StandardResponse::success(
@@ -637,7 +744,10 @@ impl McpTools {
     // ==================== File Analysis ====================
 
     /// Find large files
-    pub async fn find_large_files(&self, size_threshold_bytes: u64) -> ProtocolResult<serde_json::Value> {
+    pub async fn find_large_files(
+        &self,
+        size_threshold_bytes: u64,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self.tools.find_large_files(size_threshold_bytes).await {
             Ok(files) => wrap_response(StandardResponse::success(
@@ -674,7 +784,8 @@ impl McpTools {
         let engine = crate::semantic::SemanticEngine::new();
         match engine.analyze(&content, ext) {
             Ok(items) => {
-                let items_value = serde_json::to_value(&items).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+                let items_value = serde_json::to_value(&items)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
                 wrap_response(StandardResponse::success(
                     "semantic_search",
                     serde_json::json!({
@@ -710,8 +821,14 @@ impl McpTools {
 
         // Get metrics summary if available
         let metrics_status = crate::metrics::get_metrics()
-            .map(|m| serde_json::to_value(crate::metrics::MetricsSummary::from_metrics(m)).unwrap_or_default())
-            .unwrap_or_else(|| serde_json::to_value(crate::metrics::MetricsSummary::unavailable()).unwrap_or_default());
+            .map(|m| {
+                serde_json::to_value(crate::metrics::MetricsSummary::from_metrics(m))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_else(|| {
+                serde_json::to_value(crate::metrics::MetricsSummary::unavailable())
+                    .unwrap_or_default()
+            });
 
         wrap_response(StandardResponse::success(
             "health_check",

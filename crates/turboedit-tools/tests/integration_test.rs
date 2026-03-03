@@ -443,11 +443,14 @@ async fn test_diff_files_identical() {
     // Identical files should have no diff lines (lines starting with '-' or '+' in content)
     // Note: The diff may contain '---' and '+++' headers but no actual changes
     let has_changes = diff.lines().any(|line| {
-        (line.starts_with('-') || line.starts_with('+')) &&
-        !line.starts_with("---") &&
-        !line.starts_with("+++")
+        (line.starts_with('-') || line.starts_with('+'))
+            && !line.starts_with("---")
+            && !line.starts_with("+++")
     });
-    assert!(!has_changes, "Identical files should have no content changes");
+    assert!(
+        !has_changes,
+        "Identical files should have no content changes"
+    );
 }
 
 #[tokio::test]
@@ -603,7 +606,10 @@ async fn test_create_and_apply_patch() {
             // Verify result
             let content = tools.read_file("patch.txt").await.unwrap();
             // Note: simple patch implementation may not be perfect, just verify it changed
-            assert_ne!(content, original, "Content should have changed after applying patch");
+            assert_ne!(
+                content, original,
+                "Content should have changed after applying patch"
+            );
         }
         Err(e) => {
             // Patch parsing can be fragile, log and continue
@@ -643,7 +649,10 @@ async fn test_merge_no_conflicts() {
         .unwrap();
 
     // Modify line 2 (our changes)
-    tools.write_file("merge.txt", "line1\nour line 2\nline3").await.unwrap();
+    tools
+        .write_file("merge.txt", "line1\nour line 2\nline3")
+        .await
+        .unwrap();
 
     // Merge with their changes to line 3
     let result = tools
@@ -652,11 +661,17 @@ async fn test_merge_no_conflicts() {
         .unwrap();
 
     // Should succeed because we modified different lines
-    assert!(result.success, "Merge should succeed when different lines are modified");
+    assert!(
+        result.success,
+        "Merge should succeed when different lines are modified"
+    );
     assert!(!result.merged_content.is_empty());
     // Verify both changes are present
-    assert!(result.merged_content.contains("our line 2") || result.merged_content.contains("their line 3"),
-        "Merged content should contain changes from at least one side");
+    assert!(
+        result.merged_content.contains("our line 2")
+            || result.merged_content.contains("their line 3"),
+        "Merged content should contain changes from at least one side"
+    );
 }
 
 #[tokio::test]
@@ -790,7 +805,10 @@ async fn test_clear_history() {
     // After clearing, list_snapshots should return an empty list
     // (SQLite storage returns empty, in-memory may return error)
     if let Ok(snapshots) = tools.list_snapshots("clear.txt").await {
-        assert!(snapshots.is_empty(), "Snapshots should be empty after clearing");
+        assert!(
+            snapshots.is_empty(),
+            "Snapshots should be empty after clearing"
+        );
     }
     // Error is also acceptable - no history means error in some implementations
 }

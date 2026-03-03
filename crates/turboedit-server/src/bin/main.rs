@@ -1,12 +1,12 @@
 //! TurboEdit MCP Server CLI
 
 use clap::Parser;
+use opentelemetry::global;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use std::path::PathBuf;
 use turboedit_server::TurboEditServer;
 use turbomcp_server::McpHandlerExt;
 use turbomcp_telemetry::TelemetryConfig;
-use opentelemetry::global;
-use opentelemetry_sdk::metrics::SdkMeterProvider;
 
 /// TurboEdit - LLM-optimized file editing server
 #[derive(Parser, Debug)]
@@ -46,7 +46,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .log_level(args.log_level.clone())
             .build();
 
-        Some(config.init().map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?)
+        Some(
+            config
+                .init()
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?,
+        )
     } else {
         // HTTP/WebSocket: Use simple logger
         use simple_logger::SimpleLogger;

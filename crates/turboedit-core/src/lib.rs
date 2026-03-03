@@ -14,8 +14,8 @@ pub mod edit;
 pub mod error;
 
 pub use edit::{
-    ConflictRegion, EditConfig, EditEngine, EditResult, HistoryManager, MatchStrategy,
-    MergeResult, SearchReplaceBlock, SearchResult, Snapshot, SnapshotInfo, compute_hash,
+    ConflictRegion, EditConfig, EditEngine, EditResult, HistoryManager, MatchStrategy, MergeResult,
+    SearchReplaceBlock, SearchResult, Snapshot, SnapshotInfo, compute_hash,
 };
 pub use error::{Error, Result};
 

@@ -11,8 +11,8 @@
 
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Parser, Query, QueryCursor};
-use turboedit_core::Result;
 use turboedit_core::Error;
+use turboedit_core::Result;
 
 /// Supported languages for semantic analysis
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,10 +60,28 @@ impl Language {
     /// Get the default query for identifying major code blocks (functions, classes, etc.)
     pub fn get_query(&self) -> &'static str {
         match self {
-            Self::Rust => "(function_item name: (identifier) @name) @item (struct_item name: (type_identifier) @name) @item (impl_item type: (type_identifier) @name) @item (enum_item name: (type_identifier) @name) @item (trait_item name: (identifier) @name) @item",
-            Self::Python => "(function_definition name: (identifier) @name) @item (class_definition name: (identifier) @name) @item",
-            Self::Javascript | Self::Typescript => "(function_declaration name: (identifier) @name) @item (class_declaration name: (identifier) @name) @item (method_definition name: (property_identifier) @name) @item (variable_declarator name: (identifier) @name value: (arrow_function)) @item",
-            Self::Go => "(function_declaration name: (identifier) @name) @item (type_declaration (type_spec name: (type_identifier) @name)) @item (method_declaration name: (field_identifier) @name) @item",
+            Self::Rust => "(function_item name: (identifier) @name) @item",
+            Self::Python => {
+                r#"
+                (function_definition name: (identifier) @name) @item
+                (class_definition name: (identifier) @name) @item
+            "#
+            }
+            Self::Javascript | Self::Typescript => {
+                r#"
+                (function_declaration name: (identifier) @name) @item
+                (class_declaration name: (identifier) @name) @item
+                (method_definition name: (property_identifier) @name) @item
+                (variable_declarator name: (identifier) @name value: (arrow_function)) @item
+            "#
+            }
+            Self::Go => {
+                r#"
+                (function_declaration name: (identifier) @name) @item
+                (type_declaration (type_spec name: (type_identifier) @name)) @item
+                (method_declaration name: (field_identifier) @name) @item
+            "#
+            }
             _ => "(function_item name: (identifier) @name) @item",
         }
     }
@@ -71,6 +89,12 @@ impl Language {
 
 /// Semantic code analysis engine
 pub struct SemanticEngine {}
+
+impl Default for SemanticEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl SemanticEngine {
     /// Create a new semantic engine
@@ -80,22 +104,25 @@ impl SemanticEngine {
 
     /// Analyze code content to identify semantic items
     pub fn analyze(&self, content: &str, extension: &str) -> Result<Vec<SemanticItem>> {
-        let lang_enum = Language::from_extension(extension)
-            .ok_or_else(|| Error::Other(format!("Unsupported language extension: {}", extension)))?;
-        
+        let lang_enum = Language::from_extension(extension).ok_or_else(|| {
+            Error::Other(format!("Unsupported language extension: {}", extension))
+        })?;
+
         let mut parser = Parser::new();
-        parser.set_language(&lang_enum.get_language())
+        parser
+            .set_language(&lang_enum.get_language())
             .map_err(|e| Error::Other(format!("Failed to set tree-sitter language: {}", e)))?;
-        
-        let tree = parser.parse(content, None)
+
+        let tree = parser
+            .parse(content, None)
             .ok_or_else(|| Error::Other("Failed to parse content".to_string()))?;
-        
+
         let query = Query::new(&lang_enum.get_language(), lang_enum.get_query())
             .map_err(|e| Error::Other(format!("Failed to create tree-sitter query: {}", e)))?;
-        
+
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
-        
+
         let mut items = Vec::new();
         while let Some(m) = matches.next() {
             let mut name = String::new();
@@ -113,7 +140,7 @@ impl SemanticEngine {
                     end_line = capture.node.end_position().row + 1; // 1-based
                 }
             }
-            
+
             if !name.is_empty() {
                 items.push(SemanticItem {
                     name,
@@ -123,10 +150,10 @@ impl SemanticEngine {
                 });
             }
         }
-        
+
         // Sort items by start line
         items.sort_by_key(|i| i.start_line);
-        
+
         Ok(items)
     }
 }

@@ -525,14 +525,16 @@ impl EditEngine {
             }
         }
 
-        best_match.map(|(position, distance, similarity, matched_text)| SearchResult {
-            position,
-            strategy: MatchStrategy::Fuzzy {
-                distance,
-                similarity,
+        best_match.map(
+            |(position, distance, similarity, matched_text)| SearchResult {
+                position,
+                strategy: MatchStrategy::Fuzzy {
+                    distance,
+                    similarity,
+                },
+                matched_text,
             },
-            matched_text,
-        })
+        )
     }
 
     /// Apply SEARCH/REPLACE blocks to content
@@ -657,12 +659,10 @@ impl EditEngine {
         // Track which lines changed in ours and theirs (line index -> new content)
         let mut ours_modified: std::collections::HashMap<usize, String> =
             std::collections::HashMap::new();
-        let mut ours_deleted: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
+        let mut ours_deleted: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut theirs_modified: std::collections::HashMap<usize, String> =
             std::collections::HashMap::new();
-        let mut theirs_deleted: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
+        let mut theirs_deleted: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
         // Simple line-by-line comparison for ours
         for (i, base_line) in base_lines.iter().enumerate() {
@@ -857,12 +857,11 @@ impl EditEngine {
 
     /// Apply a unified diff patch using diffy
     pub fn apply_patch(&self, content: &str, patch_str: &str) -> Result<String> {
-        use diffy::{apply, Patch};
+        use diffy::{Patch, apply};
 
-        let patch: Patch<'_, str> =
-            Patch::from_str(patch_str).map_err(|e| Error::ParseError {
-                reason: format!("Failed to parse patch: {}", e),
-            })?;
+        let patch: Patch<'_, str> = Patch::from_str(patch_str).map_err(|e| Error::ParseError {
+            reason: format!("Failed to parse patch: {}", e),
+        })?;
 
         apply(content, &patch).map_err(|e| Error::Other(format!("Failed to apply patch: {}", e)))
     }
@@ -1019,9 +1018,7 @@ new content
         let content = "Hello world\nThis is a test\nGoodbye world";
         let search = "This is a test";
 
-        let result = engine
-            .find_match_with_fallback(content, search)
-            .unwrap();
+        let result = engine.find_match_with_fallback(content, search).unwrap();
         assert!(matches!(result.strategy, MatchStrategy::Exact));
     }
 
@@ -1031,9 +1028,7 @@ new content
         let content = "    function foo() {\n        return 42;\n    }";
         let search = "function foo() {\n    return 42;\n}";
 
-        let result = engine
-            .find_match_with_fallback(content, search)
-            .unwrap();
+        let result = engine.find_match_with_fallback(content, search).unwrap();
         assert!(matches!(
             result.strategy,
             MatchStrategy::IndentationNormalized
@@ -1046,9 +1041,7 @@ new content
         let content = "function   foo()  {\nreturn   42;\n}";
         let search = "function foo() { return 42; }";
 
-        let result = engine
-            .find_match_with_fallback(content, search)
-            .unwrap();
+        let result = engine.find_match_with_fallback(content, search).unwrap();
         assert!(matches!(
             result.strategy,
             MatchStrategy::WhitespaceNormalized
@@ -1061,9 +1054,7 @@ new content
         let content = "function foo() {\n    return 42;\n}";
         let search = "function foo() {\n    return 43;\n}"; // One char difference
 
-        let result = engine
-            .find_match_with_fallback(content, search)
-            .unwrap();
+        let result = engine.find_match_with_fallback(content, search).unwrap();
         assert!(matches!(result.strategy, MatchStrategy::Fuzzy { .. }));
     }
 
@@ -1092,8 +1083,7 @@ new content
             replace: "This is modified".to_string(),
         };
 
-        let (result, _warnings, _strategies) =
-            engine.apply_blocks(content, &[block]).unwrap();
+        let (result, _warnings, _strategies) = engine.apply_blocks(content, &[block]).unwrap();
         assert!(result.contains("This is modified"));
         assert!(!result.contains("This is a test"));
     }
@@ -1153,8 +1143,7 @@ new content
             },
         ];
 
-        let (result, _warnings, _strategies) =
-            engine.apply_blocks(content, &blocks).unwrap();
+        let (result, _warnings, _strategies) = engine.apply_blocks(content, &blocks).unwrap();
         assert!(result.contains("1st"));
         assert!(result.contains("2nd"));
         assert!(result.contains("third"));

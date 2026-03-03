@@ -8,11 +8,11 @@
 //! - Rate limiting metrics
 
 use opentelemetry::{
-    metrics::{Counter, Histogram, Meter, UpDownCounter},
     KeyValue,
+    metrics::{Counter, Histogram, Meter, UpDownCounter},
 };
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Global metrics instance
@@ -164,8 +164,10 @@ impl TurboEditMetrics {
 
     /// Record an operation start (returns guard for automatic completion tracking)
     pub fn operation_start(&self, operation: &str) -> OperationGuard<'_> {
-        self.operations_total.add(1, &[KeyValue::new("operation", operation.to_string())]);
-        self.concurrent_operations.add(1, &[KeyValue::new("operation", operation.to_string())]);
+        self.operations_total
+            .add(1, &[KeyValue::new("operation", operation.to_string())]);
+        self.concurrent_operations
+            .add(1, &[KeyValue::new("operation", operation.to_string())]);
         OperationGuard {
             metrics: self,
             operation: operation.to_string(),
@@ -183,17 +185,23 @@ impl TurboEditMetrics {
 
     /// Record operation failure
     pub fn record_failure(&self, operation: &str, error_type: &str) {
-        self.operations_failed.add(1, &[KeyValue::new("operation", operation.to_string())]);
-        self.errors_by_type.add(1, &[
-            KeyValue::new("operation", operation.to_string()),
-            KeyValue::new("error_type", error_type.to_string()),
-        ]);
+        self.operations_failed
+            .add(1, &[KeyValue::new("operation", operation.to_string())]);
+        self.errors_by_type.add(
+            1,
+            &[
+                KeyValue::new("operation", operation.to_string()),
+                KeyValue::new("error_type", error_type.to_string()),
+            ],
+        );
     }
 
     /// Record file I/O
     pub fn record_file_io(&self, operation: &str, size: u64, is_write: bool) {
-        self.files_processed.add(1, &[KeyValue::new("operation", operation.to_string())]);
-        self.file_size_bytes.record(size, &[KeyValue::new("operation", operation.to_string())]);
+        self.files_processed
+            .add(1, &[KeyValue::new("operation", operation.to_string())]);
+        self.file_size_bytes
+            .record(size, &[KeyValue::new("operation", operation.to_string())]);
         if is_write {
             self.bytes_written.add(size, &[]);
         } else {
@@ -216,7 +224,8 @@ impl TurboEditMetrics {
     /// Record snapshot creation
     pub fn record_snapshot_created(&self, size_bytes: u64) {
         self.snapshots_created.add(1, &[]);
-        self.snapshot_storage_bytes.fetch_add(size_bytes, Ordering::Relaxed);
+        self.snapshot_storage_bytes
+            .fetch_add(size_bytes, Ordering::Relaxed);
     }
 
     /// Record snapshot restoration
@@ -226,7 +235,8 @@ impl TurboEditMetrics {
 
     /// Record rate limit hit
     pub fn record_rate_limit_hit(&self, operation: &str) {
-        self.rate_limit_hits.add(1, &[KeyValue::new("operation", operation.to_string())]);
+        self.rate_limit_hits
+            .add(1, &[KeyValue::new("operation", operation.to_string())]);
     }
 
     /// Get current snapshot storage size
@@ -266,14 +276,14 @@ impl<'a> OperationGuard<'a> {
 impl Drop for OperationGuard<'_> {
     fn drop(&mut self) {
         // Decrement concurrent counter
-        self.metrics.concurrent_operations.add(
-            -1,
-            &[KeyValue::new("operation", self.operation.clone())],
-        );
+        self.metrics
+            .concurrent_operations
+            .add(-1, &[KeyValue::new("operation", self.operation.clone())]);
 
         // If not explicitly recorded, treat as failure (likely panic)
         if !self.recorded {
-            self.metrics.record_failure(&self.operation, "unrecorded_completion");
+            self.metrics
+                .record_failure(&self.operation, "unrecorded_completion");
         }
     }
 }

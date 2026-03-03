@@ -8,8 +8,13 @@
 //! - Rate limiting via governor
 //! - Request ID tracking for idempotency
 
+use crate::metrics::get_metrics;
 use dashmap::DashMap;
-use governor::{Quota, RateLimiter, clock::DefaultClock, state::{InMemoryState, NotKeyed}};
+use governor::{
+    Quota, RateLimiter,
+    clock::DefaultClock,
+    state::{InMemoryState, NotKeyed},
+};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -17,11 +22,9 @@ use std::sync::{Arc, RwLock};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, instrument, warn};
 use turboedit_core::{
-    compute_hash, EditEngine, EditResult, Error, HistoryManager,
-    Result, SnapshotInfo,
+    EditEngine, EditResult, Error, HistoryManager, Result, SnapshotInfo, compute_hash,
 };
 use ulid::Ulid;
-use crate::metrics::get_metrics;
 
 // File system utilities
 use globset::Glob;
@@ -88,7 +91,10 @@ impl SnapshotStore {
     /// Create or open a snapshot database with WAL mode
     pub fn new(db_path: &Path, wal_mode: bool) -> Result<Self> {
         let conn = Connection::open(db_path).map_err(|e| {
-            Error::Other(format!("Failed to open snapshot database at {:?}: {}", db_path, e))
+            Error::Other(format!(
+                "Failed to open snapshot database at {:?}: {}",
+                db_path, e
+            ))
         })?;
 
         // Enable WAL mode for better concurrent read performance
@@ -122,12 +128,7 @@ impl SnapshotStore {
             )",
             [],
         )
-        .map_err(|e| {
-            Error::Other(format!(
-                "Failed to create workspace_snapshots table: {}",
-                e
-            ))
-        })?;
+        .map_err(|e| Error::Other(format!("Failed to create workspace_snapshots table: {}", e)))?;
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS workspace_snapshot_files (
@@ -163,14 +164,15 @@ impl SnapshotStore {
         )
         .ok();
 
-        Ok(Self { conn: Arc::new(std::sync::Mutex::new(conn)) })
+        Ok(Self {
+            conn: Arc::new(std::sync::Mutex::new(conn)),
+        })
     }
 
     /// Create an in-memory snapshot store (for testing)
     pub fn in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory().map_err(|e| {
-            Error::Other(format!("Failed to create in-memory database: {}", e))
-        })?;
+        let conn = Connection::open_in_memory()
+            .map_err(|e| Error::Other(format!("Failed to create in-memory database: {}", e)))?;
 
         // Create tables
         conn.execute(
@@ -197,12 +199,7 @@ impl SnapshotStore {
             )",
             [],
         )
-        .map_err(|e| {
-            Error::Other(format!(
-                "Failed to create workspace_snapshots table: {}",
-                e
-            ))
-        })?;
+        .map_err(|e| Error::Other(format!("Failed to create workspace_snapshots table: {}", e)))?;
 
         conn.execute(
             "CREATE TABLE workspace_snapshot_files (
@@ -221,7 +218,9 @@ impl SnapshotStore {
             ))
         })?;
 
-        Ok(Self { conn: Arc::new(std::sync::Mutex::new(conn)) })
+        Ok(Self {
+            conn: Arc::new(std::sync::Mutex::new(conn)),
+        })
     }
 
     /// Save a snapshot
@@ -240,7 +239,10 @@ impl SnapshotStore {
             })
             .as_secs() as i64;
 
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         conn.execute(
                 "INSERT OR REPLACE INTO snapshots (file_path, hash, content, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![file_path, hash, content, message, timestamp],
@@ -252,7 +254,10 @@ impl SnapshotStore {
 
     /// Get a snapshot by hash
     pub fn get_snapshot(&self, file_path: &str, hash: &str) -> Result<String> {
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         let content: String = conn
             .query_row(
                 "SELECT content FROM snapshots WHERE file_path = ?1 AND hash = ?2",
@@ -266,7 +271,10 @@ impl SnapshotStore {
 
     /// List snapshots for a file
     pub fn list_snapshots(&self, file_path: &str) -> Result<Vec<SnapshotInfo>> {
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         let mut stmt = conn
             .prepare("SELECT hash, message, timestamp FROM snapshots WHERE file_path = ?1 ORDER BY timestamp DESC")
             .map_err(|e| Error::Other(format!("Failed to prepare statement: {}", e)))?;
@@ -276,8 +284,8 @@ impl SnapshotStore {
                 let hash: String = row.get(0)?;
                 let message: Option<String> = row.get(1)?;
                 let timestamp_secs: i64 = row.get(2)?;
-                let timestamp = std::time::UNIX_EPOCH
-                    + std::time::Duration::from_secs(timestamp_secs as u64);
+                let timestamp =
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(timestamp_secs as u64);
                 Ok(SnapshotInfo {
                     hash,
                     message,
@@ -293,12 +301,15 @@ impl SnapshotStore {
 
     /// Clear snapshots for a file
     pub fn clear_snapshots(&self, file_path: &str) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         conn.execute(
-                "DELETE FROM snapshots WHERE file_path = ?1",
-                params![file_path],
-            )
-            .map_err(|e| Error::Other(format!("Failed to clear snapshots: {}", e)))?;
+            "DELETE FROM snapshots WHERE file_path = ?1",
+            params![file_path],
+        )
+        .map_err(|e| Error::Other(format!("Failed to clear snapshots: {}", e)))?;
         Ok(())
     }
 
@@ -317,7 +328,10 @@ impl SnapshotStore {
             })
             .as_secs() as i64;
 
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         conn.execute(
                 "INSERT INTO workspace_snapshots (workspace_hash, message, timestamp, file_count) VALUES (?1, ?2, ?3, ?4)",
                 params![workspace_hash, message, timestamp, file_hashes.len() as i64],
@@ -340,7 +354,10 @@ impl SnapshotStore {
         &self,
         workspace_hash: &str,
     ) -> Result<Vec<(String, String)>> {
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         let mut stmt = conn
             .prepare(
                 "SELECT file_path, file_hash FROM workspace_snapshot_files WHERE workspace_hash = ?1",
@@ -360,7 +377,10 @@ impl SnapshotStore {
 
     /// List workspace snapshots
     pub fn list_workspace_snapshots(&self) -> Result<Vec<WorkspaceSnapshotMeta>> {
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         let mut stmt = conn
             .prepare("SELECT workspace_hash, message, timestamp, file_count FROM workspace_snapshots ORDER BY timestamp DESC")
             .map_err(|e| Error::Other(format!("Failed to prepare statement: {}", e)))?;
@@ -470,15 +490,24 @@ impl SnapshotStore {
                 tracing::warn!("System clock before Unix epoch, using timestamp 0");
                 std::time::Duration::ZERO
             })
-            .as_secs() as i64 - max_age_secs as i64;
+            .as_secs() as i64
+            - max_age_secs as i64;
 
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
-        let deleted = conn.execute(
-            "DELETE FROM snapshots WHERE timestamp < ?1",
-            params![cutoff],
-        ).map_err(|e| Error::Other(format!("Failed to purge old snapshots: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM snapshots WHERE timestamp < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| Error::Other(format!("Failed to purge old snapshots: {}", e)))?;
 
-        debug!("Purged {} snapshots older than {} seconds", deleted, max_age_secs);
+        debug!(
+            "Purged {} snapshots older than {} seconds",
+            deleted, max_age_secs
+        );
         Ok(deleted)
     }
 
@@ -488,12 +517,17 @@ impl SnapshotStore {
             return Ok(0);
         }
 
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
 
         // Get all unique file paths
-        let mut stmt = conn.prepare("SELECT DISTINCT file_path FROM snapshots")
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT file_path FROM snapshots")
             .map_err(|e| Error::Other(format!("Failed to prepare statement: {}", e)))?;
-        let file_paths: Vec<String> = stmt.query_map([], |row| row.get(0))
+        let file_paths: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
             .map_err(|e| Error::Other(format!("Failed to query file paths: {}", e)))?
             .filter_map(|r| r.ok())
             .collect();
@@ -503,17 +537,22 @@ impl SnapshotStore {
 
         for file_path in file_paths {
             // Delete all but the most recent N snapshots for this file
-            let deleted = conn.execute(
-                "DELETE FROM snapshots WHERE file_path = ?1 AND id NOT IN (
+            let deleted = conn
+                .execute(
+                    "DELETE FROM snapshots WHERE file_path = ?1 AND id NOT IN (
                     SELECT id FROM snapshots WHERE file_path = ?1
                     ORDER BY timestamp DESC LIMIT ?2
                 )",
-                params![file_path, max_per_file as i64],
-            ).map_err(|e| Error::Other(format!("Failed to purge excess snapshots: {}", e)))?;
+                    params![file_path, max_per_file as i64],
+                )
+                .map_err(|e| Error::Other(format!("Failed to purge excess snapshots: {}", e)))?;
             total_deleted += deleted;
         }
 
-        debug!("Purged {} excess snapshots (limit: {} per file)", total_deleted, max_per_file);
+        debug!(
+            "Purged {} excess snapshots (limit: {} per file)",
+            total_deleted, max_per_file
+        );
         Ok(total_deleted)
     }
 
@@ -523,17 +562,25 @@ impl SnapshotStore {
             return Ok(0);
         }
 
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
 
         // Delete all but the most recent N snapshots globally
-        let deleted = conn.execute(
-            "DELETE FROM snapshots WHERE id NOT IN (
+        let deleted = conn
+            .execute(
+                "DELETE FROM snapshots WHERE id NOT IN (
                 SELECT id FROM snapshots ORDER BY timestamp DESC LIMIT ?1
             )",
-            params![max_total as i64],
-        ).map_err(|e| Error::Other(format!("Failed to purge excess total snapshots: {}", e)))?;
+                params![max_total as i64],
+            )
+            .map_err(|e| Error::Other(format!("Failed to purge excess total snapshots: {}", e)))?;
 
-        debug!("Purged {} excess total snapshots (limit: {})", deleted, max_total);
+        debug!(
+            "Purged {} excess total snapshots (limit: {})",
+            deleted, max_total
+        );
         Ok(deleted)
     }
 
@@ -568,20 +615,29 @@ impl SnapshotStore {
 
     /// Get total snapshot count
     pub fn snapshot_count(&self) -> Result<usize> {
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM snapshots", [], |row| row.get(0))
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM snapshots", [], |row| row.get(0))
             .map_err(|e| Error::Other(format!("Failed to count snapshots: {}", e)))?;
         Ok(count as usize)
     }
 
     /// Get total storage size in bytes (approximate)
     pub fn storage_size(&self) -> Result<u64> {
-        let conn = self.conn.lock().map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
-        let size: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM snapshots",
-            [],
-            |row| row.get(0),
-        ).map_err(|e| Error::Other(format!("Failed to calculate storage size: {}", e)))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let size: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM snapshots",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::Other(format!("Failed to calculate storage size: {}", e)))?;
         Ok(size as u64)
     }
 }
@@ -670,20 +726,30 @@ impl FileTools {
             .unwrap_or_else(|_| working_dir.as_ref().to_path_buf());
 
         // Try to create persistent snapshot store
-        let db_path = canonical_working_dir.join(".turboedit").join("snapshots.db");
-        let (snapshot_store, status) = match Self::init_snapshot_store(&db_path, config.sqlite_wal_mode) {
+        let db_path = canonical_working_dir
+            .join(".turboedit")
+            .join("snapshots.db");
+        let (snapshot_store, status) = match Self::init_snapshot_store(
+            &db_path,
+            config.sqlite_wal_mode,
+        ) {
             Ok(store) => {
                 info!("Initialized persistent snapshot store at {:?}", db_path);
                 (Some(store), SnapshotStoreStatus::Persistent(db_path))
             }
             Err(e) => {
-                warn!("Failed to initialize persistent snapshot store: {}. Using in-memory fallback.", e);
+                warn!(
+                    "Failed to initialize persistent snapshot store: {}. Using in-memory fallback.",
+                    e
+                );
                 (None, SnapshotStoreStatus::InMemory(e.to_string()))
             }
         };
 
         // Create rate limiter
-        let quota = Quota::per_second(NonZeroU32::new(config.rate_limit_per_second).unwrap_or(NonZeroU32::new(100).unwrap()));
+        let quota = Quota::per_second(
+            NonZeroU32::new(config.rate_limit_per_second).unwrap_or(NonZeroU32::new(100).unwrap()),
+        );
         let rate_limiter = Arc::new(RateLimiter::direct(quota));
 
         Self {
@@ -704,7 +770,10 @@ impl FileTools {
     fn init_snapshot_store(db_path: &Path, wal_mode: bool) -> Result<SnapshotStore> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
-                Error::Other(format!("Failed to create snapshot directory {:?}: {}", parent, e))
+                Error::Other(format!(
+                    "Failed to create snapshot directory {:?}: {}",
+                    parent, e
+                ))
             })?;
         }
         SnapshotStore::new(db_path, wal_mode)
@@ -728,7 +797,8 @@ impl FileTools {
 
     /// Get snapshot store status
     pub fn snapshot_store_status(&self) -> SnapshotStoreStatus {
-        self.snapshot_store_status.read()
+        self.snapshot_store_status
+            .read()
             .map(|s| s.clone())
             .unwrap_or(SnapshotStoreStatus::Disabled)
     }
@@ -771,10 +841,13 @@ impl FileTools {
             self.cleanup_expired_cache();
         }
 
-        self.request_cache.insert(request_id.to_string(), CachedRequest {
-            result,
-            created_at: std::time::Instant::now(),
-        });
+        self.request_cache.insert(
+            request_id.to_string(),
+            CachedRequest {
+                result,
+                created_at: std::time::Instant::now(),
+            },
+        );
     }
 
     /// Remove expired entries from the request cache
@@ -846,7 +919,9 @@ impl FileTools {
 
         let snapshot_status = match self.snapshot_store_status.read() {
             Ok(status) => match &*status {
-                SnapshotStoreStatus::Persistent(path) => Some(format!("persistent: {}", path.display())),
+                SnapshotStoreStatus::Persistent(path) => {
+                    Some(format!("persistent: {}", path.display()))
+                }
                 SnapshotStoreStatus::InMemory(reason) => Some(format!("in-memory ({})", reason)),
                 SnapshotStoreStatus::Disabled => None,
             },
@@ -888,7 +963,9 @@ impl FileTools {
                 match component {
                     Component::Prefix(p) => normalized.push(p.as_os_str()),
                     Component::RootDir => normalized.push(Component::RootDir),
-                    Component::ParentDir => { normalized.pop(); }
+                    Component::ParentDir => {
+                        normalized.pop();
+                    }
                     Component::CurDir => {}
                     Component::Normal(name) => normalized.push(name),
                 }
@@ -999,7 +1076,9 @@ impl FileTools {
         let resolved = self.resolve_path(path)?;
 
         if !resolved.exists() {
-            if let Some(g) = guard { g.failure("file_not_found"); }
+            if let Some(g) = guard {
+                g.failure("file_not_found");
+            }
             return Err(Error::file_not_found(resolved));
         }
 
@@ -1010,11 +1089,15 @@ impl FileTools {
                 if let Some(metrics) = get_metrics() {
                     metrics.record_file_io("read_file", content.len() as u64, false);
                 }
-                if let Some(g) = guard { g.success(); }
+                if let Some(g) = guard {
+                    g.success();
+                }
                 Ok(content)
             }
             Err(e) => {
-                if let Some(g) = guard { g.failure("io_error"); }
+                if let Some(g) = guard {
+                    g.failure("io_error");
+                }
                 Err(Error::io(e))
             }
         }
@@ -1032,30 +1115,41 @@ impl FileTools {
         if let Some(parent) = resolved.parent()
             && let Err(e) = tokio::fs::create_dir_all(parent).await
         {
-            if let Some(g) = guard { g.failure("dir_create_error"); }
+            if let Some(g) = guard {
+                g.failure("dir_create_error");
+            }
             return Err(Error::io(e));
         }
 
         // Use proper async file writing with explicit flush
         let write_result = async {
-            let mut file = tokio::fs::File::create(&resolved).await.map_err(Error::io)?;
-            file.write_all(content.as_bytes()).await.map_err(Error::io)?;
+            let mut file = tokio::fs::File::create(&resolved)
+                .await
+                .map_err(Error::io)?;
+            file.write_all(content.as_bytes())
+                .await
+                .map_err(Error::io)?;
             file.flush().await.map_err(Error::io)?;
             file.sync_all().await.map_err(Error::io)?;
             Ok::<(), Error>(())
-        }.await;
+        }
+        .await;
 
         match write_result {
             Ok(()) => {
                 if let Some(metrics) = get_metrics() {
                     metrics.record_file_io("write_file", content_len, true);
                 }
-                if let Some(g) = guard { g.success(); }
+                if let Some(g) = guard {
+                    g.success();
+                }
                 debug!("Successfully wrote {} bytes to {:?}", content_len, resolved);
                 Ok(())
             }
             Err(e) => {
-                if let Some(g) = guard { g.failure("io_error"); }
+                if let Some(g) = guard {
+                    g.failure("io_error");
+                }
                 Err(e)
             }
         }
@@ -1077,7 +1171,9 @@ impl FileTools {
         let current_content = match tokio::fs::read_to_string(&resolved).await {
             Ok(c) => c,
             Err(e) => {
-                if let Some(g) = guard { g.failure("io_error"); }
+                if let Some(g) = guard {
+                    g.failure("io_error");
+                }
                 return Err(Error::io(e));
             }
         };
@@ -1085,7 +1181,9 @@ impl FileTools {
         if let Some(expected) = expected_hash {
             let actual = compute_hash(&current_content);
             if expected != actual {
-                if let Some(g) = guard { g.failure("hash_mismatch"); }
+                if let Some(g) = guard {
+                    g.failure("hash_mismatch");
+                }
                 return Err(Error::hash_mismatch(expected.to_string(), actual));
             }
         }
@@ -1093,7 +1191,9 @@ impl FileTools {
         let blocks = match self.edit_engine.parse_blocks(edits) {
             Ok(b) => b,
             Err(e) => {
-                if let Some(g) = guard { g.failure("parse_error"); }
+                if let Some(g) = guard {
+                    g.failure("parse_error");
+                }
                 return Err(e);
             }
         };
@@ -1115,15 +1215,21 @@ impl FileTools {
         let result = match edit_result {
             Ok(Ok(Ok(r))) => r,
             Ok(Ok(Err(e))) => {
-                if let Some(g) = guard { g.failure("apply_error"); }
+                if let Some(g) = guard {
+                    g.failure("apply_error");
+                }
                 return Err(e);
             }
             Ok(Err(e)) => {
-                if let Some(g) = guard { g.failure("spawn_error"); }
+                if let Some(g) = guard {
+                    g.failure("spawn_error");
+                }
                 return Err(Error::Other(format!("Edit task panicked: {}", e)));
             }
             Err(_) => {
-                if let Some(g) = guard { g.failure("timeout"); }
+                if let Some(g) = guard {
+                    g.failure("timeout");
+                }
                 return Err(Error::Other(format!(
                     "Edit operation timed out after {}ms (possible DoS attempt via fuzzy matching)",
                     self.config.edit_timeout_ms
@@ -1156,15 +1262,21 @@ impl FileTools {
             let new_content = match apply_result {
                 Ok(Ok(Ok((content, _, _)))) => content,
                 Ok(Ok(Err(e))) => {
-                    if let Some(g) = guard { g.failure("apply_error"); }
+                    if let Some(g) = guard {
+                        g.failure("apply_error");
+                    }
                     return Err(e);
                 }
                 Ok(Err(e)) => {
-                    if let Some(g) = guard { g.failure("spawn_error"); }
+                    if let Some(g) = guard {
+                        g.failure("spawn_error");
+                    }
                     return Err(Error::Other(format!("Apply task panicked: {}", e)));
                 }
                 Err(_) => {
-                    if let Some(g) = guard { g.failure("timeout"); }
+                    if let Some(g) = guard {
+                        g.failure("timeout");
+                    }
                     return Err(Error::Other(format!(
                         "Apply operation timed out after {}ms",
                         self.config.edit_timeout_ms
@@ -1174,15 +1286,22 @@ impl FileTools {
 
             // Use proper async file writing with explicit flush
             let write_result = async {
-                let mut file = tokio::fs::File::create(&resolved).await.map_err(Error::io)?;
-                file.write_all(new_content.as_bytes()).await.map_err(Error::io)?;
+                let mut file = tokio::fs::File::create(&resolved)
+                    .await
+                    .map_err(Error::io)?;
+                file.write_all(new_content.as_bytes())
+                    .await
+                    .map_err(Error::io)?;
                 file.flush().await.map_err(Error::io)?;
                 file.sync_all().await.map_err(Error::io)?;
                 Ok::<(), Error>(())
-            }.await;
+            }
+            .await;
 
             if let Err(e) = write_result {
-                if let Some(g) = guard { g.failure("write_error"); }
+                if let Some(g) = guard {
+                    g.failure("write_error");
+                }
                 return Err(e);
             }
 
@@ -1191,7 +1310,9 @@ impl FileTools {
             }
         }
 
-        if let Some(g) = guard { g.success(); }
+        if let Some(g) = guard {
+            g.success();
+        }
         Ok(result)
     }
 
@@ -1332,16 +1453,20 @@ impl FileTools {
     /// This is automatically called every 100 snapshot operations, but can be
     /// called manually if needed.
     pub async fn run_snapshot_expiration(&self) -> Result<usize> {
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
         if let Some(store) = store_opt {
-            let deleted = store.run_expiration_policy_async(
-                self.config.snapshot_max_age_secs,
-                self.config.snapshot_max_per_file,
-                self.config.snapshot_max_total,
-            ).await?;
+            let deleted = store
+                .run_expiration_policy_async(
+                    self.config.snapshot_max_age_secs,
+                    self.config.snapshot_max_per_file,
+                    self.config.snapshot_max_total,
+                )
+                .await?;
 
             if deleted > 0 {
                 debug!("Snapshot expiration: purged {} old snapshots", deleted);
@@ -1354,7 +1479,9 @@ impl FileTools {
 
     /// Get snapshot storage statistics
     pub async fn snapshot_stats(&self) -> Result<SnapshotStats> {
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
@@ -1390,40 +1517,50 @@ impl FileTools {
         let content_size = content.len() as u64;
 
         // Try persistent storage first (async to avoid blocking)
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
         if let Some(store) = store_opt {
-            let result = store.save_snapshot_async(
-                path.to_string(),
-                content.clone(),
-                message.clone(),
-            ).await;
+            let result = store
+                .save_snapshot_async(path.to_string(), content.clone(), message.clone())
+                .await;
             if result.is_ok() {
                 if let Some(metrics) = get_metrics() {
                     metrics.record_snapshot_created(content_size);
                 }
-                if let Some(g) = guard { g.success(); }
+                if let Some(g) = guard {
+                    g.success();
+                }
 
                 // Periodic expiration: run every 100 snapshots
                 // Use Acquire/Release ordering for proper synchronization
-                let count = self.snapshot_counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let count = self
+                    .snapshot_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if count > 0 && count.is_multiple_of(100) {
                     // Use compare_exchange to ensure only one expiration task runs at a time
                     // This prevents multiple concurrent snapshots from spawning duplicate tasks
-                    if self.expiration_running.compare_exchange(
-                        false,
-                        true,
-                        std::sync::atomic::Ordering::AcqRel,
-                        std::sync::atomic::Ordering::Acquire,
-                    ).is_ok() {
+                    if self
+                        .expiration_running
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
                         // We won the race - spawn expiration task
                         let self_clone = self.clone();
                         tokio::spawn(async move {
                             let result = self_clone.run_snapshot_expiration().await;
                             // Clear the flag when done, regardless of result
-                            self_clone.expiration_running.store(false, std::sync::atomic::Ordering::Release);
+                            self_clone
+                                .expiration_running
+                                .store(false, std::sync::atomic::Ordering::Release);
                             if let Err(e) = result {
                                 warn!("Snapshot expiration failed: {}", e);
                             }
@@ -1438,7 +1575,9 @@ impl FileTools {
         }
 
         // Fall back to in-memory storage
-        let mut histories = self.histories.write()
+        let mut histories = self
+            .histories
+            .write()
             .map_err(|e| Error::Other(format!("Lock poisoned: {}", e)))?;
         let history = histories.entry(path.to_string()).or_default();
         let hash = history.snapshot(&content, message);
@@ -1446,7 +1585,9 @@ impl FileTools {
         if let Some(metrics) = get_metrics() {
             metrics.record_snapshot_created(content_size);
         }
-        if let Some(g) = guard { g.success(); }
+        if let Some(g) = guard {
+            g.success();
+        }
         Ok(hash)
     }
 
@@ -1458,12 +1599,17 @@ impl FileTools {
         self.check_rate_limit().await?;
 
         // Try persistent storage first (async to avoid blocking)
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
         let content = if let Some(store) = store_opt {
-            store.get_snapshot_async(path.to_string(), hash.to_string()).await.ok()
+            store
+                .get_snapshot_async(path.to_string(), hash.to_string())
+                .await
+                .ok()
         } else {
             None
         };
@@ -1475,21 +1621,27 @@ impl FileTools {
             let histories = match self.histories.read() {
                 Ok(h) => h,
                 Err(e) => {
-                    if let Some(g) = guard { g.failure("lock_poisoned"); }
+                    if let Some(g) = guard {
+                        g.failure("lock_poisoned");
+                    }
                     return Err(Error::Other(format!("Lock poisoned: {}", e)));
                 }
             };
             let history = match histories.get(path) {
                 Some(h) => h,
                 None => {
-                    if let Some(g) = guard { g.failure("no_history"); }
+                    if let Some(g) = guard {
+                        g.failure("no_history");
+                    }
                     return Err(Error::Other(format!("No history found for file: {}", path)));
                 }
             };
             match history.rollback_to(hash) {
                 Ok(c) => c,
                 Err(e) => {
-                    if let Some(g) = guard { g.failure("rollback_error"); }
+                    if let Some(g) = guard {
+                        g.failure("rollback_error");
+                    }
                     return Err(e);
                 }
             }
@@ -1500,7 +1652,9 @@ impl FileTools {
             if let Some(metrics) = get_metrics() {
                 metrics.record_snapshot_restored();
             }
-            if let Some(g) = guard { g.success(); }
+            if let Some(g) = guard {
+                g.success();
+            }
         }
         result
     }
@@ -1508,7 +1662,9 @@ impl FileTools {
     /// List all snapshots for a file
     pub async fn list_snapshots(&self, path: &str) -> Result<Vec<SnapshotInfo>> {
         // Try persistent storage first (async to avoid blocking)
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
@@ -1517,7 +1673,9 @@ impl FileTools {
         }
 
         // Fall back to in-memory storage
-        let histories = self.histories.read()
+        let histories = self
+            .histories
+            .read()
             .map_err(|e| Error::Other(format!("Lock poisoned: {}", e)))?;
         let history = histories
             .get(path)
@@ -1528,7 +1686,9 @@ impl FileTools {
     /// Clear history for a specific file
     pub async fn clear_history(&self, path: &str) -> Result<()> {
         // Clear from persistent storage (async to avoid blocking)
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
@@ -1550,7 +1710,8 @@ impl FileTools {
         if paths.len() > self.config.max_batch_files {
             return Err(Error::Other(format!(
                 "Batch size {} exceeds maximum {}",
-                paths.len(), self.config.max_batch_files
+                paths.len(),
+                self.config.max_batch_files
             )));
         }
 
@@ -1588,7 +1749,8 @@ impl FileTools {
         if operations.len() > self.config.max_batch_files {
             return Err(Error::Other(format!(
                 "Batch size {} exceeds maximum {}",
-                operations.len(), self.config.max_batch_files
+                operations.len(),
+                self.config.max_batch_files
             )));
         }
 
@@ -1682,12 +1844,17 @@ impl FileTools {
         let guard = get_metrics().map(|m| m.operation_start("merge_file"));
 
         // Get the base version from history (async to avoid blocking)
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
         let persistent_content = if let Some(store) = store_opt {
-            store.get_snapshot_async(path.to_string(), base_hash.to_string()).await.ok()
+            store
+                .get_snapshot_async(path.to_string(), base_hash.to_string())
+                .await
+                .ok()
         } else {
             None
         };
@@ -1699,21 +1866,27 @@ impl FileTools {
             let histories = match self.histories.read() {
                 Ok(h) => h,
                 Err(e) => {
-                    if let Some(g) = guard { g.failure("lock_poisoned"); }
+                    if let Some(g) = guard {
+                        g.failure("lock_poisoned");
+                    }
                     return Err(Error::Other(format!("Lock poisoned: {}", e)));
                 }
             };
             let history = match histories.get(path) {
                 Some(h) => h,
                 None => {
-                    if let Some(g) = guard { g.failure("no_history"); }
+                    if let Some(g) = guard {
+                        g.failure("no_history");
+                    }
                     return Err(Error::Other(format!("No history found for file: {}", path)));
                 }
             };
             match history.rollback_to(base_hash) {
                 Ok(c) => c,
                 Err(e) => {
-                    if let Some(g) = guard { g.failure("base_not_found"); }
+                    if let Some(g) = guard {
+                        g.failure("base_not_found");
+                    }
                     return Err(e);
                 }
             }
@@ -1723,16 +1896,19 @@ impl FileTools {
         let our_content = self.read_file(path).await?;
 
         // Perform 3-way merge using the core engine
-        let core_result = match self
-            .edit_engine
-            .three_way_merge(&base_content, &our_content, their_content)
-        {
-            Ok(r) => r,
-            Err(e) => {
-                if let Some(g) = guard { g.failure("merge_error"); }
-                return Err(e);
-            }
-        };
+        let core_result =
+            match self
+                .edit_engine
+                .three_way_merge(&base_content, &our_content, their_content)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some(g) = guard {
+                        g.failure("merge_error");
+                    }
+                    return Err(e);
+                }
+            };
 
         // Record conflict metrics
         if let Some(metrics) = get_metrics() {
@@ -1746,7 +1922,9 @@ impl FileTools {
             self.write_file(path, &core_result.merged_content).await?;
         }
 
-        if let Some(g) = guard { g.success(); }
+        if let Some(g) = guard {
+            g.success();
+        }
         Ok(MergeResult {
             success: core_result.success,
             merged_content: core_result.merged_content,
@@ -1824,10 +2002,13 @@ impl FileTools {
         let mut results = Vec::new();
 
         let files = self
-            .list_files_recursive(glob_pattern, Some(ListFilesOptions {
-                max_depth: Some(max_depth),
-                ..Default::default()
-            }))
+            .list_files_recursive(
+                glob_pattern,
+                Some(ListFilesOptions {
+                    max_depth: Some(max_depth),
+                    ..Default::default()
+                }),
+            )
             .await?;
 
         let resolved_dir = self.resolve_path(directory)?;
@@ -1892,7 +2073,9 @@ impl FileTools {
     /// Create a unified diff patch using diffy
     pub async fn create_patch(&self, path: &str, new_content: &str) -> Result<String> {
         let old_content = self.read_file(path).await?;
-        Ok(self.edit_engine.create_patch(&old_content, new_content, path))
+        Ok(self
+            .edit_engine
+            .create_patch(&old_content, new_content, path))
     }
 
     /// Apply a unified diff patch using diffy
@@ -1935,13 +2118,18 @@ impl FileTools {
     /// Diff a file against a specific snapshot
     pub async fn diff_versions(&self, path: &str, hash1: &str, hash2: &str) -> Result<String> {
         // Get store reference once for both lookups (async to avoid blocking)
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
         // Get content for hash1
         let persistent_content1 = if let Some(ref store) = store_opt {
-            store.get_snapshot_async(path.to_string(), hash1.to_string()).await.ok()
+            store
+                .get_snapshot_async(path.to_string(), hash1.to_string())
+                .await
+                .ok()
         } else {
             None
         };
@@ -1949,7 +2137,9 @@ impl FileTools {
         let content1 = if let Some(c) = persistent_content1 {
             c
         } else {
-            let histories = self.histories.read()
+            let histories = self
+                .histories
+                .read()
                 .map_err(|e| Error::Other(format!("Lock poisoned: {}", e)))?;
             let history = histories
                 .get(path)
@@ -1959,7 +2149,10 @@ impl FileTools {
 
         // Get content for hash2
         let persistent_content2 = if let Some(ref store) = store_opt {
-            store.get_snapshot_async(path.to_string(), hash2.to_string()).await.ok()
+            store
+                .get_snapshot_async(path.to_string(), hash2.to_string())
+                .await
+                .ok()
         } else {
             None
         };
@@ -1967,7 +2160,9 @@ impl FileTools {
         let content2 = if let Some(c) = persistent_content2 {
             c
         } else {
-            let histories = self.histories.read()
+            let histories = self
+                .histories
+                .read()
                 .map_err(|e| Error::Other(format!("Lock poisoned: {}", e)))?;
             let history = histories
                 .get(path)
@@ -2102,23 +2297,41 @@ impl FileTools {
                 opts.dirwalk_options = repo.dirwalk_options().ok();
             });
 
-            if let Ok(mut index_worktree_iter) = status_platform.into_index_worktree_iter(Vec::new()) {
-                while let Some(item_res) = index_worktree_iter.next() {
-                    if let Ok(item) = item_res {
-                        let path = item.rela_path().to_string();
-                        if path.starts_with(".git") {
-                            continue;
-                        }
+            // Index vs Worktree (Modified, Deleted, Untracked)
+            // Use the combined iterator approach if available, otherwise just worktree
+            if let Ok(mut index_worktree_iter) =
+                status_platform.into_index_worktree_iter(Vec::new())
+            {
+                for item in index_worktree_iter.by_ref().flatten() {
+                    let path = item.rela_path().to_string();
+                    if path.starts_with(".git") {
+                        continue;
+                    }
 
-                        if let Some(summary) = item.summary() {
-                            use gix::status::index_worktree::iter::Summary;
-                            match summary {
-                                Summary::Modified | Summary::TypeChange => modified.push(path),
-                                Summary::Added => untracked.push(path),
-                                Summary::Removed => deleted.push(path),
-                                Summary::Renamed | Summary::Copied => modified.push(path),
-                                _ => {}
+                    if let Some(summary) = item.summary() {
+                        use gix::status::index_worktree::iter::Summary;
+                        match summary {
+                            Summary::Modified | Summary::TypeChange => {
+                                if !modified.contains(&path) {
+                                    modified.push(path);
+                                }
                             }
+                            Summary::Added => {
+                                if !untracked.contains(&path) {
+                                    untracked.push(path);
+                                }
+                            }
+                            Summary::Removed => {
+                                if !deleted.contains(&path) {
+                                    deleted.push(path);
+                                }
+                            }
+                            Summary::Renamed | Summary::Copied => {
+                                if !modified.contains(&path) {
+                                    modified.push(path);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2166,7 +2379,8 @@ impl FileTools {
         if files.len() > self.config.max_batch_files {
             return Err(Error::Other(format!(
                 "Workspace snapshot would include {} files, exceeding maximum {}",
-                files.len(), self.config.max_batch_files
+                files.len(),
+                self.config.max_batch_files
             )));
         }
 
@@ -2188,16 +2402,16 @@ impl FileTools {
         let workspace_hash = compute_hash(&composite_data);
 
         // Save to persistent storage (async to avoid blocking)
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
         if let Some(store) = store_opt {
-            store.save_workspace_snapshot_async(
-                workspace_hash.clone(),
-                message.clone(),
-                file_hashes,
-            ).await?;
+            store
+                .save_workspace_snapshot_async(workspace_hash.clone(), message.clone(), file_hashes)
+                .await?;
         }
 
         let timestamp = chrono::Utc::now().to_rfc3339();
@@ -2217,12 +2431,16 @@ impl FileTools {
         workspace_hash: String,
     ) -> Result<serde_json::Value> {
         // Get files from persistent storage (async to avoid blocking)
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
         let files = if let Some(store) = store_opt {
-            store.get_workspace_snapshot_files_async(workspace_hash.clone()).await?
+            store
+                .get_workspace_snapshot_files_async(workspace_hash.clone())
+                .await?
         } else {
             return Err(Error::Other(
                 "Persistent snapshot storage not available".to_string(),
@@ -2250,7 +2468,9 @@ impl FileTools {
     /// List all workspace snapshots
     pub async fn list_workspace_snapshots(&self) -> Result<Vec<WorkspaceSnapshot>> {
         // Async to avoid blocking the runtime
-        let store_opt = self.snapshot_store.read()
+        let store_opt = self
+            .snapshot_store
+            .read()
             .ok()
             .and_then(|guard| guard.clone());
 
@@ -2477,10 +2697,8 @@ impl FileTools {
                     while !remaining.is_empty() {
                         // Check if remaining starts with pattern (case-insensitive)
                         // Only collect enough chars to compare with pattern
-                        let remaining_prefix: String = remaining
-                            .chars()
-                            .take(pattern_char_count)
-                            .collect();
+                        let remaining_prefix: String =
+                            remaining.chars().take(pattern_char_count).collect();
 
                         if remaining_prefix.to_lowercase() == pattern_lower {
                             // Found a match - append replacement and skip pattern
@@ -2554,7 +2772,10 @@ impl FileTools {
         let opts = options.unwrap_or_default();
         let files = self.list_files_recursive(Some(pattern), None).await?;
 
-        let max_files = opts.max_files.unwrap_or(100).min(self.config.max_batch_files);
+        let max_files = opts
+            .max_files
+            .unwrap_or(100)
+            .min(self.config.max_batch_files);
         let files_to_process = &files[..files.len().min(max_files)];
 
         let mut operations = Vec::with_capacity(files_to_process.len());
@@ -2630,7 +2851,10 @@ impl FileTools {
         let opts = options.unwrap_or_default();
         let files = self.list_files_recursive(Some(pattern), None).await?;
 
-        let max_files = opts.max_files.unwrap_or(100).min(self.config.max_batch_files);
+        let max_files = opts
+            .max_files
+            .unwrap_or(100)
+            .min(self.config.max_batch_files);
         let files_to_process = &files[..files.len().min(max_files)];
 
         let mut operations = Vec::with_capacity(files_to_process.len());
@@ -2745,7 +2969,8 @@ impl FileTools {
                 let duplicates_count = files.len() - 1;
 
                 total_duplicates += duplicates_count;
-                wasted_space = wasted_space.saturating_add(size.saturating_mul(duplicates_count as u64));
+                wasted_space =
+                    wasted_space.saturating_add(size.saturating_mul(duplicates_count as u64));
 
                 duplicate_groups.push(DuplicateGroup {
                     hash,
@@ -2756,8 +2981,12 @@ impl FileTools {
         }
 
         duplicate_groups.sort_by(|a, b| {
-            let waste_a = a.size_bytes.saturating_mul((a.files.len().saturating_sub(1)) as u64);
-            let waste_b = b.size_bytes.saturating_mul((b.files.len().saturating_sub(1)) as u64);
+            let waste_a = a
+                .size_bytes
+                .saturating_mul((a.files.len().saturating_sub(1)) as u64);
+            let waste_b = b
+                .size_bytes
+                .saturating_mul((b.files.len().saturating_sub(1)) as u64);
             waste_b.cmp(&waste_a)
         });
 
@@ -3014,8 +3243,8 @@ impl FileTools {
         }
 
         // Safely convert to usize with overflow check
-        let read_len = usize::try_from(actual_end - actual_start)
-            .map_err(|_| Error::InvalidInput {
+        let read_len =
+            usize::try_from(actual_end - actual_start).map_err(|_| Error::InvalidInput {
                 message: format!(
                     "Read range {} bytes exceeds maximum addressable size",
                     actual_end - actual_start
@@ -3023,7 +3252,9 @@ impl FileTools {
             })?;
 
         let mut file = tokio::fs::File::open(&resolved).await.map_err(Error::io)?;
-        file.seek(std::io::SeekFrom::Start(actual_start)).await.map_err(Error::io)?;
+        file.seek(std::io::SeekFrom::Start(actual_start))
+            .await
+            .map_err(Error::io)?;
 
         let mut buffer = vec![0u8; read_len];
         file.read_exact(&mut buffer).await.map_err(Error::io)?;
@@ -3174,7 +3405,9 @@ impl FileTools {
             let chunk_start = pos.saturating_sub(CHUNK_SIZE);
             let chunk_len = (pos - chunk_start) as usize;
 
-            file.seek(std::io::SeekFrom::Start(chunk_start)).await.map_err(Error::io)?;
+            file.seek(std::io::SeekFrom::Start(chunk_start))
+                .await
+                .map_err(Error::io)?;
             let mut buffer = vec![0u8; chunk_len];
             file.read_exact(&mut buffer).await.map_err(Error::io)?;
 
@@ -3198,9 +3431,11 @@ impl FileTools {
             .unwrap_or(0);
 
         // Read the content
-        file.seek(std::io::SeekFrom::Start(start_byte)).await.map_err(Error::io)?;
-        let read_len = usize::try_from(file_size - start_byte)
-            .map_err(|_| Error::InvalidInput {
+        file.seek(std::io::SeekFrom::Start(start_byte))
+            .await
+            .map_err(Error::io)?;
+        let read_len =
+            usize::try_from(file_size - start_byte).map_err(|_| Error::InvalidInput {
                 message: format!(
                     "Tail content {} bytes exceeds maximum addressable size",
                     file_size - start_byte
@@ -3243,7 +3478,9 @@ impl FileTools {
 
         // If file is small enough, just read it all
         if total_lines <= head_lines + tail_lines {
-            let content = tokio::fs::read_to_string(&resolved).await.map_err(Error::io)?;
+            let content = tokio::fs::read_to_string(&resolved)
+                .await
+                .map_err(Error::io)?;
             return Ok(FilePreview {
                 head: content.clone(),
                 tail: String::new(),
@@ -3256,7 +3493,9 @@ impl FileTools {
         let head_result = self.read_file_head(path, head_lines).await?;
         let tail_result = self.read_file_tail(path, tail_lines).await?;
 
-        let lines_omitted = total_lines.saturating_sub(head_lines).saturating_sub(tail_lines);
+        let lines_omitted = total_lines
+            .saturating_sub(head_lines)
+            .saturating_sub(tail_lines);
 
         Ok(FilePreview {
             head: head_result.content,
@@ -3301,7 +3540,9 @@ impl FileTools {
             tokio::fs::create_dir_all(parent).await.map_err(Error::io)?;
         }
 
-        let mut file = tokio::fs::File::create(&resolved).await.map_err(Error::io)?;
+        let mut file = tokio::fs::File::create(&resolved)
+            .await
+            .map_err(Error::io)?;
 
         for chunk in chunks {
             file.write_all(chunk.as_bytes()).await.map_err(Error::io)?;

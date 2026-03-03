@@ -16,13 +16,6 @@ pub mod response;
 pub mod semantic;
 
 pub use file_tools::{
-    // Core file tools
-    FileTools,
-    FileToolsConfig,
-    SnapshotStore,
-    SnapshotStoreStatus,
-    SnapshotStats,
-    WorkspaceSnapshotMeta,
     // Result types
     ApplyPatchResult,
     BatchEditOp,
@@ -42,6 +35,9 @@ pub use file_tools::{
     FileReplaceChange,
     FileSearchResult,
     FileStats,
+    // Core file tools
+    FileTools,
+    FileToolsConfig,
     FindAndReplaceOptions,
     FindAndReplaceResult,
     GitStatusInfo,
@@ -52,12 +48,16 @@ pub use file_tools::{
     MergeResult,
     PartialReadResult,
     SearchMatch,
+    SnapshotStats,
+    SnapshotStore,
+    SnapshotStoreStatus,
     TreeNode,
     WorkingDirInfo,
     WorkspaceSnapshot,
+    WorkspaceSnapshotMeta,
 };
 pub use mcp_tools::{McpTools, ProtocolResult};
-pub use metrics::{get_metrics, init_metrics, MetricsSummary, OperationGuard, TurboEditMetrics};
+pub use metrics::{MetricsSummary, OperationGuard, TurboEditMetrics, get_metrics, init_metrics};
 pub use response::StandardResponse;
 pub use semantic::{Language, SemanticEngine, SemanticItem};
 pub use turboedit_core::{

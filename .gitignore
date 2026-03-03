@@ -9,3 +9,11 @@ Cargo.lock
 *~
 
 .strategy
+.turboedit/
+*.json
+!Cargo.toml
+!package.json
+!composer.json
+!deno.json
+!tsconfig.json
+!jsconfig.json
