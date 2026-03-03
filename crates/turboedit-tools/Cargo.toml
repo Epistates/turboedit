@@ -1,0 +1,68 @@
+[package]
+name = "turboedit-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "File operation tools with security and hash-based conflict detection"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+turboedit-core.workspace = true
+turbomcp-protocol.workspace = true
+tokio = { workspace = true, features = ["full", "io-util"] }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+tracing.workspace = true
+stringzilla.workspace = true
+similar.workspace = true
+dissimilar.workspace = true
+reconcile-text.workspace = true
+serde_json_path.workspace = true
+json-patch.workspace = true
+walkdir.workspace = true
+globset.workspace = true
+ignore.workspace = true
+regex.workspace = true
+chrono.workspace = true
+gix.workspace = true
+blake3.workspace = true
+# Persistent snapshot storage
+rusqlite = { workspace = true, features = ["bundled"] }
+# Proper unified diff parsing
+diffy.workspace = true
+# Rate limiting and concurrency
+governor.workspace = true
+dashmap.workspace = true
+# Request tracking
+ulid.workspace = true
+# Async utilities
+async-trait.workspace = true
+futures.workspace = true
+
+# OpenTelemetry for metrics and tracing
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+tracing-opentelemetry.workspace = true
+
+# Semantic search with tree-sitter
+tree-sitter.workspace = true
+streaming-iterator.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-c-sharp.workspace = true
+tree-sitter-cpp.workspace = true
+tree-sitter-java.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

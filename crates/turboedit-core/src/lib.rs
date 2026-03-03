@@ -1,0 +1,29 @@
+//! LLM-optimized file editing with SEARCH/REPLACE blocks
+//!
+//! Inspired by aider's proven approach that reduced GPT-4 laziness by 3X.
+//! Uses git merge conflict syntax which LLMs know intimately from training data.
+//!
+//! ## Implementation
+//! Uses best-in-class Rust libraries:
+//! - `ropey` for efficient text representation
+//! - `stringzilla` for SIMD-accelerated search
+//! - `similar` for diff generation
+//! - `imbl` for efficient snapshots and rollback
+
+pub mod edit;
+pub mod error;
+
+pub use edit::{
+    ConflictRegion, EditConfig, EditEngine, EditResult, HistoryManager, MatchStrategy,
+    MergeResult, SearchReplaceBlock, SearchResult, Snapshot, SnapshotInfo, compute_hash,
+};
+pub use error::{Error, Result};
+
+/// Re-export commonly used types
+pub mod prelude {
+    pub use crate::edit::{
+        ConflictRegion, EditConfig, EditEngine, EditResult, HistoryManager, MatchStrategy,
+        MergeResult, SearchReplaceBlock, SearchResult, SnapshotInfo, compute_hash,
+    };
+    pub use crate::error::{Error, Result};
+}
