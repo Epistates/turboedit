@@ -4,9 +4,9 @@
 
 TurboEdit is a high-performance file editing MCP (Model Context Protocol) server that provides intelligent file operations optimized for Large Language Models. It is built using **best-in-class Rust libraries** to ensure world-class performance, reliability, and security.
 
-## 🎯 Key Features
+## Key Features
 
-### 1. **LLM-Optimized SEARCH/REPLACE Editing** (The Crown Jewel 👑)
+### 1. **LLM-Optimized SEARCH/REPLACE Editing**
 
 Instead of rewriting entire files, LLMs use precise SEARCH/REPLACE blocks with git merge conflict syntax. This reduces token usage, prevents "LLM laziness", and ensures structural integrity.
 
@@ -40,7 +40,7 @@ Consistent, LLM-friendly JSON response envelope with performance timing and sugg
 
 ---
 
-## 🚀 Usage
+## Usage
 
 ### As MCP Server (STDIO) - Recommended for IDEs
 
@@ -62,7 +62,7 @@ turboedit --transport websocket --port 3000
 
 ---
 
-## 🛠️ MCP Tools (v0.2.0)
+## MCP Tools (v0.2.0)
 
 All tools are prefixed with `turboedit__` for consistent discovery.
 
@@ -92,7 +92,7 @@ Merge JSON objects or arrays with type-safe validation.
 
 ---
 
-## 🏗️ Architecture
+## Architecture
 
 - **ropey**: Efficient text representation (used by Helix editor).
 - **stringzilla**: SIMD-accelerated string operations.
@@ -103,7 +103,7 @@ Merge JSON objects or arrays with type-safe validation.
 
 ---
 
-## 📦 Installation
+## Installation
 
 ```bash
 # Clone repository
@@ -115,12 +115,12 @@ cargo build --release
 cargo install --path crates/turboedit-server
 ```
 
-## 🔒 Security
+## Security
 
 - **Path Traversal Protection**: All operations are strictly scoped to the working directory.
 - **Hash Verification**: Protects against concurrent modifications and lost updates.
 - **Native Implementation**: No shell execution; all operations use pure-Rust libraries.
 
-## 📝 License
+## License
 
 MIT
