@@ -6,14 +6,20 @@
 //! - Adds timing information
 //! - Provides suggested next steps
 
+use crate::command_tools::{CommandTools, ExecOptions};
 use crate::file_tools::{
     BatchEditOp, BulkOperationOptions, FileTools, FindAndReplaceOptions, ListFilesOptions,
 };
+use crate::git_tools::{
+    GitCommitOptions, GitDiffOptions, GitResetOptions, GitStashOptions, GitTools,
+};
+use crate::policy::{PolicyConfig, PolicyEngine};
 use crate::response::StandardResponse;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use turboedit_core::{Error, compute_hash};
+use turbomcp::prelude::RequestContext;
 
 /// Protocol result type for MCP compatibility
 pub type ProtocolResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -34,26 +40,53 @@ fn protocol_err(e: Error) -> Box<dyn std::error::Error + Send + Sync> {
 #[derive(Clone)]
 pub struct McpTools {
     tools: Arc<FileTools>,
+    commands: CommandTools,
+    git: GitTools,
+    policy: Arc<PolicyEngine>,
 }
 
 impl McpTools {
-    /// Create new MCP tools wrapper from FileTools
+    /// Create new MCP tools wrapper from FileTools (default policy).
     pub fn new(tools: FileTools) -> Self {
+        Self::with_policy(tools, PolicyConfig::default())
+    }
+
+    /// Create with a specific policy configuration.
+    pub fn with_policy(tools: FileTools, policy_cfg: PolicyConfig) -> Self {
+        let policy = Arc::new(PolicyEngine::new(policy_cfg));
+        let commands = CommandTools::new(tools.working_dir(), policy.clone());
+        let git = GitTools::new(tools.working_dir(), policy.clone());
         Self {
             tools: Arc::new(tools),
+            commands,
+            git,
+            policy,
         }
     }
 
     /// Create from path (convenience method)
     pub fn with_path(working_dir: impl AsRef<Path>) -> Self {
-        Self {
-            tools: Arc::new(FileTools::new(working_dir)),
-        }
+        Self::new(FileTools::new(working_dir))
     }
 
     /// Get the underlying FileTools
     pub fn file_tools(&self) -> &FileTools {
         &self.tools
+    }
+
+    /// Get the command toolkit (exec / which / env_info).
+    pub fn command_tools(&self) -> &CommandTools {
+        &self.commands
+    }
+
+    /// Get the git toolkit (read & write).
+    pub fn git_tools(&self) -> &GitTools {
+        &self.git
+    }
+
+    /// Get the policy engine (for runtime config tweaks / inspection).
+    pub fn policy(&self) -> &PolicyEngine {
+        &self.policy
     }
 
     /// Get working directory
@@ -858,10 +891,351 @@ impl McpTools {
                     "bulk_operations",
                     "rate_limiting",
                     "idempotent_operations",
-                    "opentelemetry_metrics"
-                ]
+                    "opentelemetry_metrics",
+                    "command_execution",
+                    "permission_policy",
+                    "elicitation_prompts"
+                ],
+                "policy": serde_json::to_value(self.policy.snapshot()).unwrap_or_default()
             }),
             start,
         ))
+    }
+
+    // ==================== Command Execution ====================
+
+    /// Spawn a process. Routes through the policy engine — when a session
+    /// is attached, the user is asked via elicitation; otherwise the
+    /// allow/deny lists decide.
+    pub async fn exec(
+        &self,
+        ctx: Option<&RequestContext>,
+        command: String,
+        args: Vec<String>,
+        opts: ExecOptions,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.commands.exec(ctx, command, args, opts).await {
+            Ok(result) => wrap_response(StandardResponse::success(
+                "exec",
+                serde_json::to_value(&result).map_err(|e| {
+                    Box::new(e) as Box<dyn std::error::Error + Send + Sync>
+                })?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    /// Locate a binary on PATH. Read-only — no permission check.
+    pub async fn which(&self, command: String) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        let r = self.commands.which(&command);
+        wrap_response(StandardResponse::success(
+            "which",
+            serde_json::to_value(&r)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+            start,
+        ))
+    }
+
+    /// Snapshot of host environment (OS, shell, PATH, toolchain versions).
+    pub async fn env_info(&self) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        let info = self.commands.env_info().await;
+        wrap_response(StandardResponse::success(
+            "env_info",
+            serde_json::to_value(&info)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+            start,
+        ))
+    }
+
+    // ==================== Partial reads (large files) ====================
+
+    /// Read a byte range `[start, end)`. Useful for sampling huge files
+    /// without loading the whole thing.
+    pub async fn read_range(
+        &self,
+        path: String,
+        start: u64,
+        end: Option<u64>,
+    ) -> ProtocolResult<serde_json::Value> {
+        let started = Instant::now();
+        match self.tools.read_file_range(&path, start, end).await {
+            Ok(r) => wrap_response(StandardResponse::success(
+                "read_range",
+                serde_json::json!({
+                    "path": path,
+                    "content": r.content,
+                    "start_byte": r.start_byte,
+                    "end_byte": r.end_byte,
+                    "total_size": r.total_size,
+                    "truncated": r.truncated
+                }),
+                started,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    /// Read a 1-indexed line range `[start_line, end_line]` (inclusive).
+    pub async fn read_lines(
+        &self,
+        path: String,
+        start_line: usize,
+        end_line: Option<usize>,
+    ) -> ProtocolResult<serde_json::Value> {
+        let started = Instant::now();
+        match self.tools.read_file_lines(&path, start_line, end_line).await {
+            Ok(r) => wrap_response(StandardResponse::success(
+                "read_lines",
+                serde_json::json!({
+                    "path": path,
+                    "content": r.content,
+                    "start_byte": r.start_byte,
+                    "end_byte": r.end_byte,
+                    "total_size": r.total_size,
+                    "truncated": r.truncated
+                }),
+                started,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    /// First N lines of a file.
+    pub async fn head(&self, path: String, lines: usize) -> ProtocolResult<serde_json::Value> {
+        let started = Instant::now();
+        match self.tools.read_file_head(&path, lines).await {
+            Ok(r) => wrap_response(StandardResponse::success(
+                "head",
+                serde_json::json!({
+                    "path": path,
+                    "content": r.content,
+                    "lines": lines,
+                    "total_size": r.total_size,
+                    "truncated": r.truncated
+                }),
+                started,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    /// Last N lines of a file (efficient — seeks from end).
+    pub async fn tail(&self, path: String, lines: usize) -> ProtocolResult<serde_json::Value> {
+        let started = Instant::now();
+        match self.tools.read_file_tail(&path, lines).await {
+            Ok(r) => wrap_response(StandardResponse::success(
+                "tail",
+                serde_json::json!({
+                    "path": path,
+                    "content": r.content,
+                    "lines": lines,
+                    "total_size": r.total_size,
+                    "truncated": r.truncated
+                }),
+                started,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    // ==================== Git read tools (no permission) ====================
+
+    pub async fn git_diff(&self, opts: GitDiffOptions) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.diff(opts).await {
+            Ok(out) => wrap_response(StandardResponse::success(
+                "git_diff",
+                serde_json::to_value(&out)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    pub async fn git_log(
+        &self,
+        limit: Option<usize>,
+        path: Option<String>,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.log(limit, path).await {
+            Ok(entries) => wrap_response(StandardResponse::success(
+                "git_log",
+                serde_json::json!({"entries": entries, "count": entries.len()}),
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    pub async fn git_show(&self, reference: String) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.show(reference).await {
+            Ok(out) => wrap_response(StandardResponse::success(
+                "git_show",
+                serde_json::to_value(&out)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    pub async fn git_branch_list(&self) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.branch_list().await {
+            Ok(branches) => wrap_response(StandardResponse::success(
+                "git_branch_list",
+                serde_json::json!({"branches": branches, "count": branches.len()}),
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    pub async fn git_blame(
+        &self,
+        path: String,
+        line: Option<u32>,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.blame(path, line).await {
+            Ok(out) => wrap_response(StandardResponse::success(
+                "git_blame",
+                serde_json::to_value(&out)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    // ==================== Git write tools (policy-gated) ====================
+
+    pub async fn git_add(
+        &self,
+        ctx: Option<&RequestContext>,
+        paths: Vec<String>,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.add(ctx, paths).await {
+            Ok(out) => wrap_response(StandardResponse::success(
+                "git_add",
+                serde_json::to_value(&out)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    pub async fn git_commit(
+        &self,
+        ctx: Option<&RequestContext>,
+        opts: GitCommitOptions,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.commit(ctx, opts).await {
+            Ok(out) => wrap_response(StandardResponse::success(
+                "git_commit",
+                serde_json::to_value(&out)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    pub async fn git_checkout(
+        &self,
+        ctx: Option<&RequestContext>,
+        target: String,
+        create: bool,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.checkout(ctx, target, create).await {
+            Ok(out) => wrap_response(StandardResponse::success(
+                "git_checkout",
+                serde_json::to_value(&out)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    pub async fn git_reset(
+        &self,
+        ctx: Option<&RequestContext>,
+        opts: GitResetOptions,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.reset(ctx, opts).await {
+            Ok(out) => wrap_response(StandardResponse::success(
+                "git_reset",
+                serde_json::to_value(&out)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    pub async fn git_branch_create(
+        &self,
+        ctx: Option<&RequestContext>,
+        name: String,
+        start_point: Option<String>,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.branch_create(ctx, name, start_point).await {
+            Ok(out) => wrap_response(StandardResponse::success(
+                "git_branch_create",
+                serde_json::to_value(&out)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    pub async fn git_branch_delete(
+        &self,
+        ctx: Option<&RequestContext>,
+        name: String,
+        force: bool,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.branch_delete(ctx, name, force).await {
+            Ok(out) => wrap_response(StandardResponse::success(
+                "git_branch_delete",
+                serde_json::to_value(&out)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    pub async fn git_stash(
+        &self,
+        ctx: Option<&RequestContext>,
+        opts: GitStashOptions,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self.git.stash(ctx, opts).await {
+            Ok(out) => wrap_response(StandardResponse::success(
+                "git_stash",
+                serde_json::to_value(&out)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
+                start,
+            )),
+            Err(e) => Err(protocol_err(e)),
+        }
     }
 }

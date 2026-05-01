@@ -9,11 +9,15 @@
 //! - Rate limiting and idempotency support
 //! - OpenTelemetry metrics and tracing
 
+pub mod command_tools;
 pub mod file_tools;
+pub mod git_tools;
 pub mod mcp_tools;
 pub mod metrics;
+pub mod policy;
 pub mod response;
 pub mod semantic;
+pub mod snapshot_store;
 
 pub use file_tools::{
     // Result types
@@ -56,8 +60,19 @@ pub use file_tools::{
     WorkspaceSnapshot,
     WorkspaceSnapshotMeta,
 };
+pub use command_tools::{
+    CommandTools, EnvInfo, ExecOptions, ExecResult, WhichResult, DEFAULT_EXEC_TIMEOUT_SECS,
+    DEFAULT_OUTPUT_CAP_BYTES, MAX_EXEC_TIMEOUT_SECS,
+};
+pub use git_tools::{
+    GitBranchInfo, GitCommitOptions, GitDiffOptions, GitLogEntry, GitOutput, GitResetMode,
+    GitResetOptions, GitStashAction, GitStashOptions, GitTools,
+};
 pub use mcp_tools::{McpTools, ProtocolResult};
 pub use metrics::{MetricsSummary, OperationGuard, TurboEditMetrics, get_metrics, init_metrics};
+pub use policy::{
+    Action as PolicyAction, DefaultPolicy, PermissionDecision, PolicyConfig, PolicyEngine,
+};
 pub use response::StandardResponse;
 pub use semantic::{Language, SemanticEngine, SemanticItem};
 pub use turboedit_core::{

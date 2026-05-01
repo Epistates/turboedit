@@ -15,14 +15,14 @@ Instead of rewriting entire files, LLMs use precise SEARCH/REPLACE blocks with g
 - **SIMD-Accelerated**: Ultra-fast string search using `stringzilla`.
 - **Fuzzy Resiliency**: Indentation-preserving and whitespace-insensitive matching.
 
-### 2. **Semantic Code Analysis** (NEW in v0.2.0)
+### 2. **Semantic Code Analysis** (NEW in v0.3.0)
 
 - **Tree-sitter integration** for AST-aware code analysis.
 - Identify functions, classes, structs, and methods with precision.
 - Support for **Rust, Python, JS/TS, Go, C#, C++, and Java**.
 - Returns 1-based line ranges for easy navigation and targeted edits.
 
-### 3. **Native Git Integration** (Modernized in v0.2.0)
+### 3. **Native Git Integration** (Modernized in v0.3.0)
 
 - Powered by **`gix` (gitoxide)** for SOTA performance.
 - Instant `git_status` reporting without shelling out.
@@ -50,7 +50,7 @@ turboedit --transport stdio --working-dir /path/to/project
 
 ### As Network Server (SOTA v3)
 
-TurboEdit v0.2.0 uses **TurboMCP v3**, enabling high-performance network transports:
+TurboEdit v0.3.0 uses **TurboMCP v3.0.7**, enabling high-performance network transports:
 
 ```bash
 # HTTP server
@@ -62,7 +62,7 @@ turboedit --transport websocket --port 3000
 
 ---
 
-## MCP Tools (v0.2.0)
+## MCP Tools (v0.3.0)
 
 All tools are prefixed with `turboedit__` for consistent discovery.
 

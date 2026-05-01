@@ -1,0 +1,838 @@
+//! CLI dispatcher.
+//!
+//! Two modes:
+//!
+//! 1. `turboedit serve …` — run as an MCP server (the original entry point).
+//! 2. `turboedit <subcommand> …` — call any tool directly without an MCP
+//!    client. Output is JSON on stdout (jq-friendly) or pretty when
+//!    `--format pretty` is set.
+//!
+//! The CLI reuses [`turboedit_tools::McpTools`] for in-process dispatch — the
+//! exact same code path that runs under the MCP server, so semantics stay in
+//! sync.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use turboedit_tools::{
+    BulkOperationOptions, ExecOptions, FileTools, FindAndReplaceOptions, GitCommitOptions,
+    GitDiffOptions, GitResetMode, GitResetOptions, GitStashAction, GitStashOptions,
+    ListFilesOptions, McpTools, PolicyConfig, ProtocolResult,
+};
+
+/// Top-level CLI entry point.
+#[derive(Parser, Debug)]
+#[command(
+    name = "turboedit",
+    version,
+    about = "LLM-optimized file editing — MCP server and direct CLI",
+    long_about = "TurboEdit can be used in two ways:\n\n  \
+        turboedit serve [--transport stdio|http|websocket]\n      \
+            Run as an MCP server (default if no subcommand is given).\n\n  \
+        turboedit <tool> [args]\n      \
+            Call any TurboEdit tool directly. Try `turboedit --help`\n      \
+            to see the full list."
+)]
+pub struct Cli {
+    /// Working directory for all operations. Defaults to the current dir.
+    #[arg(short, long, global = true, env = "TURBOEDIT_WORKING_DIR")]
+    pub working_dir: Option<PathBuf>,
+
+    /// Output format for direct tool invocations.
+    #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Json)]
+    pub format: OutputFormat,
+
+    /// Bypass the permission policy entirely. Use only in trusted automation
+    /// (CI, scripts you wrote yourself).
+    #[arg(long, global = true, env = "TURBOEDIT_AUTO_APPROVE")]
+    pub auto_approve: bool,
+
+    /// Log level (trace, debug, info, warn, error). Logs go to stderr.
+    #[arg(long, global = true, default_value = "warn")]
+    pub log_level: String,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum OutputFormat {
+    /// Compact JSON, one line. Default — easiest to pipe into jq.
+    Json,
+    /// Pretty-printed JSON.
+    Pretty,
+    /// Just the top-level result data, pretty-printed (no envelope).
+    Plain,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Run as an MCP server (default).
+    Serve(ServeArgs),
+
+    // --- file ops ---
+    /// Read a file and print its contents.
+    Read { path: String },
+    /// Read line range [start, end] (1-indexed, inclusive).
+    ReadLines {
+        path: String,
+        #[arg(long)]
+        start: usize,
+        #[arg(long)]
+        end: Option<usize>,
+    },
+    /// First N lines of a file.
+    Head { path: String, #[arg(long, default_value_t = 50)] lines: usize },
+    /// Last N lines of a file.
+    Tail { path: String, #[arg(long, default_value_t = 50)] lines: usize },
+    /// Write or overwrite a file.
+    Write {
+        path: String,
+        /// Content to write. Use `--from-file PATH` to read from disk, or `-`
+        /// to read from stdin.
+        #[arg(long)]
+        from_file: Option<String>,
+        /// Inline content (overridden by --from-file).
+        #[arg(long)]
+        content: Option<String>,
+    },
+    /// Apply SEARCH/REPLACE blocks to a file.
+    Edit {
+        path: String,
+        /// SEARCH/REPLACE block source. Use `--edits-file PATH` or `-` for stdin.
+        #[arg(long)]
+        edits_file: Option<String>,
+        #[arg(long)]
+        edits: Option<String>,
+        #[arg(long)]
+        expected_hash: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Delete a file (idempotent).
+    Delete { path: String },
+    /// Move/rename a file.
+    Move { from: String, to: String },
+    /// Copy a file.
+    Copy { from: String, to: String },
+    /// List a directory (non-recursive).
+    Ls { path: String },
+    /// Make a directory (recursive, idempotent).
+    Mkdir { path: String },
+    /// Tree view of a directory.
+    Tree {
+        path: String,
+        #[arg(long, default_value_t = 3)]
+        depth: usize,
+    },
+    /// File stats (size, mtime, etc.).
+    Stat { path: String },
+    /// Recursive list with optional glob.
+    ListFiles {
+        #[arg(long)]
+        pattern: Option<String>,
+        #[arg(long)]
+        max_depth: Option<usize>,
+        #[arg(long)]
+        include_hidden: bool,
+    },
+
+    // --- search ---
+    /// Search a single file for a pattern.
+    Find { path: String, pattern: String },
+    /// Search across files.
+    FindAll {
+        pattern: String,
+        #[arg(long, default_value = ".")]
+        directory: String,
+        #[arg(long)]
+        glob: Option<String>,
+        #[arg(long)]
+        max_depth: Option<usize>,
+    },
+    /// Find and replace across files. Always do --dry-run first.
+    Replace {
+        pattern: String,
+        replacement: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        regex: bool,
+        #[arg(long)]
+        case_insensitive: bool,
+    },
+    /// Diff two files.
+    Diff { path1: String, path2: String },
+    /// Semantic search: list functions/classes/structs in a file.
+    Semantic { path: String },
+
+    // --- snapshots ---
+    /// Snapshot a file.
+    Snapshot {
+        path: String,
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// Rollback a file to a snapshot hash.
+    Rollback { path: String, hash: String },
+    /// List snapshots for a file.
+    Snapshots { path: String },
+    /// Workspace-wide snapshot.
+    WorkspaceSnapshot {
+        message: String,
+        #[arg(long)]
+        filter: Vec<String>,
+    },
+    /// Restore a workspace snapshot.
+    RestoreWorkspace { hash: String },
+    /// List workspace snapshots.
+    WorkspaceSnapshots,
+
+    // --- commands ---
+    /// Run a command (policy-gated).
+    Exec(ExecArgs),
+    /// Locate a binary on PATH.
+    Which { command: String },
+    /// Show OS / shell / PATH / toolchain versions.
+    EnvInfo,
+
+    // --- git ---
+    /// Git operations.
+    #[command(subcommand)]
+    Git(GitCommand),
+
+    // --- json ---
+    /// JSON operations.
+    #[command(subcommand)]
+    Json(JsonCommand),
+
+    // --- bulk ---
+    /// Bulk move files matching a glob.
+    BulkMove {
+        pattern: String,
+        destination: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Bulk delete files matching a glob.
+    BulkDelete {
+        pattern: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Find files larger than N bytes.
+    LargeFiles {
+        #[arg(long)]
+        threshold_bytes: u64,
+    },
+    /// Find duplicate files (BLAKE3 content hash).
+    Duplicates,
+
+    // --- diagnostics ---
+    /// Health check (config, snapshot store, capabilities, policy).
+    Health,
+    /// Print working directory info.
+    Cwd,
+    /// Print all available tools as JSON.
+    ListTools,
+}
+
+#[derive(Args, Debug)]
+pub struct ServeArgs {
+    /// Transport mode (stdio | http | websocket | tcp | unix).
+    #[arg(short, long, default_value = "stdio")]
+    pub transport: String,
+    /// Port for http/websocket/tcp.
+    #[arg(long, default_value_t = 3000)]
+    pub port: u16,
+    /// Bind address for http/websocket/tcp.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: String,
+    /// Unix socket path (for `--transport unix`).
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// Enable OpenTelemetry metrics collection.
+    #[arg(long, env = "TURBOEDIT_METRICS")]
+    pub enable_metrics: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ExecArgs {
+    /// Command to run. Use `--` to separate command args from CLI flags.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
+    pub argv: Vec<String>,
+    /// Working directory for the child (default: server cwd).
+    #[arg(long)]
+    pub cwd: Option<String>,
+    /// Per-call timeout in seconds.
+    #[arg(long)]
+    pub timeout: Option<u64>,
+    /// Max bytes to capture from stdout/stderr.
+    #[arg(long)]
+    pub output_cap: Option<usize>,
+    /// Pass stdin content. Use `-` to read from stdin.
+    #[arg(long)]
+    pub stdin: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum GitCommand {
+    /// `git status`.
+    Status,
+    /// `git diff` (read-only).
+    Diff {
+        #[arg(long)]
+        staged: bool,
+        #[arg(long)]
+        base: Option<String>,
+        paths: Vec<String>,
+    },
+    /// `git log` (read-only).
+    Log {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// `git show REF` (read-only).
+    Show { reference: String },
+    /// List branches (read-only).
+    Branches,
+    /// `git blame PATH` (read-only).
+    Blame {
+        path: String,
+        #[arg(long)]
+        line: Option<u32>,
+    },
+    /// `git add PATHS…` (policy-gated).
+    Add { paths: Vec<String> },
+    /// `git commit -m MESSAGE` (policy-gated).
+    Commit {
+        #[arg(short, long)]
+        message: String,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        amend: bool,
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// `git checkout TARGET` (policy-gated).
+    Checkout {
+        target: String,
+        #[arg(short = 'b', long)]
+        create: bool,
+    },
+    /// `git reset` (policy-gated).
+    Reset {
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, value_enum, default_value_t = ResetModeArg::Mixed)]
+        mode: ResetModeArg,
+        paths: Vec<String>,
+    },
+    /// Create a branch (policy-gated).
+    BranchCreate {
+        name: String,
+        start_point: Option<String>,
+    },
+    /// Delete a branch (policy-gated).
+    BranchDelete {
+        name: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// `git stash` (policy-gated except `list`).
+    Stash {
+        #[arg(value_enum)]
+        action: StashActionArg,
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(long)]
+        include_untracked: bool,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum ResetModeArg {
+    Soft,
+    Mixed,
+    Hard,
+}
+
+impl From<ResetModeArg> for GitResetMode {
+    fn from(a: ResetModeArg) -> Self {
+        match a {
+            ResetModeArg::Soft => GitResetMode::Soft,
+            ResetModeArg::Mixed => GitResetMode::Mixed,
+            ResetModeArg::Hard => GitResetMode::Hard,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum StashActionArg {
+    Push,
+    Pop,
+    Apply,
+    Drop,
+    List,
+}
+
+impl From<StashActionArg> for GitStashAction {
+    fn from(a: StashActionArg) -> Self {
+        match a {
+            StashActionArg::Push => GitStashAction::Push,
+            StashActionArg::Pop => GitStashAction::Pop,
+            StashActionArg::Apply => GitStashAction::Apply,
+            StashActionArg::Drop => GitStashAction::Drop,
+            StashActionArg::List => GitStashAction::List,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum JsonCommand {
+    /// Get a value via JSONPath (e.g. `$.name`).
+    Get { path: String, json_path: String },
+    /// Set a value via JSONPath. Value is parsed as JSON.
+    Set {
+        path: String,
+        json_path: String,
+        value: String,
+    },
+    /// Merge updates into a JSON file.
+    Merge { path: String, updates: String },
+}
+
+// =====================================================================
+// Run
+// =====================================================================
+
+pub async fn run(cli: Cli) -> ExitCode {
+    let working_dir = cli
+        .working_dir
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let mut policy_cfg = PolicyConfig::default();
+    if cli.auto_approve {
+        policy_cfg.auto_approve = true;
+    }
+
+    // serve subcommand short-circuits — runs the MCP server
+    if matches!(&cli.command, None | Some(Command::Serve(_))) {
+        let serve_args = match cli.command {
+            Some(Command::Serve(a)) => a,
+            _ => ServeArgs {
+                transport: "stdio".into(),
+                port: 3000,
+                bind: "127.0.0.1".into(),
+                socket: None,
+                enable_metrics: false,
+            },
+        };
+        return match crate::server_runtime::run(working_dir, policy_cfg, serve_args, &cli.log_level)
+            .await
+        {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("turboedit: {}", e);
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    // Direct tool invocation — initialise logger to stderr and dispatch.
+    init_cli_logger(&cli.log_level);
+    let tools = build_tools(&working_dir, policy_cfg);
+
+    let result = dispatch(&tools, cli.command.unwrap()).await;
+    emit(result, cli.format)
+}
+
+fn build_tools(working_dir: &std::path::Path, policy: PolicyConfig) -> McpTools {
+    let file_tools = FileTools::new(working_dir);
+    McpTools::with_policy(file_tools, policy)
+}
+
+fn init_cli_logger(level: &str) {
+    use simple_logger::SimpleLogger;
+    let level = match level {
+        "trace" => log::LevelFilter::Trace,
+        "debug" => log::LevelFilter::Debug,
+        "info" => log::LevelFilter::Info,
+        "warn" => log::LevelFilter::Warn,
+        "error" => log::LevelFilter::Error,
+        _ => log::LevelFilter::Warn,
+    };
+    let _ = SimpleLogger::new().with_level(level).init();
+}
+
+async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::Value> {
+    use Command as C;
+    match cmd {
+        C::Serve(_) => unreachable!("Serve handled above"),
+
+        // file ops
+        C::Read { path } => tools.read_file(path).await,
+        C::ReadLines { path, start, end } => tools.read_lines(path, start, end).await,
+        C::Head { path, lines } => tools.head(path, lines).await,
+        C::Tail { path, lines } => tools.tail(path, lines).await,
+        C::Write { path, from_file, content } => {
+            let body = read_text_input(from_file, content, "content")?;
+            tools.write_file(path, body).await
+        }
+        C::Edit {
+            path,
+            edits_file,
+            edits,
+            expected_hash,
+            dry_run,
+        } => {
+            let body = read_text_input(edits_file, edits, "edits")?;
+            tools.edit_file(path, body, expected_hash, dry_run).await
+        }
+        C::Delete { path } => tools.delete_file(path).await,
+        C::Move { from, to } => tools.move_file(from, to).await,
+        C::Copy { from, to } => tools.copy_file(from, to).await,
+        C::Ls { path } => tools.list_directory(path).await,
+        C::Mkdir { path } => tools.create_directory(path).await,
+        C::Tree { path, depth } => tools.tree(path, Some(depth)).await,
+        C::Stat { path } => tools.file_stats(path).await,
+        C::ListFiles {
+            pattern,
+            max_depth,
+            include_hidden,
+        } => {
+            let opts = ListFilesOptions {
+                max_depth,
+                include_hidden,
+                ..Default::default()
+            };
+            tools.list_files(pattern, Some(opts)).await
+        }
+
+        // search
+        C::Find { path, pattern } => tools.find_in_file(path, pattern).await,
+        C::FindAll {
+            pattern,
+            directory,
+            glob,
+            max_depth,
+        } => tools.find_in_files(pattern, Some(directory), glob, max_depth).await,
+        C::Replace {
+            pattern,
+            replacement,
+            dry_run,
+            regex,
+            case_insensitive,
+        } => {
+            let opts = FindAndReplaceOptions {
+                regex,
+                case_sensitive: !case_insensitive,
+                dry_run,
+                ..Default::default()
+            };
+            tools.find_and_replace(pattern, replacement, Some(opts)).await
+        }
+        C::Diff { path1, path2 } => tools.diff_files(path1, path2).await,
+        C::Semantic { path } => tools.semantic_search(path).await,
+
+        // snapshots
+        C::Snapshot { path, message } => tools.snapshot(path, message).await,
+        C::Rollback { path, hash } => tools.rollback(path, hash).await,
+        C::Snapshots { path } => tools.list_snapshots(path).await,
+        C::WorkspaceSnapshot { message, filter } => {
+            let f = if filter.is_empty() { None } else { Some(filter) };
+            tools.create_workspace_snapshot(message, f).await
+        }
+        C::RestoreWorkspace { hash } => tools.restore_workspace_snapshot(hash).await,
+        C::WorkspaceSnapshots => tools.list_workspace_snapshots().await,
+
+        // commands
+        C::Exec(args) => {
+            if args.argv.is_empty() {
+                return Err(box_str("exec requires a command"));
+            }
+            let mut argv = args.argv;
+            let command = argv.remove(0);
+            let stdin = match args.stdin.as_deref() {
+                Some("-") => Some(read_stdin_to_end()?),
+                Some(s) => Some(s.to_string()),
+                None => None,
+            };
+            let opts = ExecOptions {
+                cwd: args.cwd,
+                env: Default::default(),
+                stdin,
+                timeout_secs: args.timeout,
+                output_cap_bytes: args.output_cap,
+            };
+            // ctx=None → no elicitation; relies on allow/deny lists or auto_approve
+            tools.exec(None, command, argv, opts).await
+        }
+        C::Which { command } => tools.which(command).await,
+        C::EnvInfo => tools.env_info().await,
+
+        // git
+        C::Git(g) => dispatch_git(tools, g).await,
+
+        // json
+        C::Json(j) => dispatch_json(tools, j).await,
+
+        // bulk
+        C::BulkMove {
+            pattern,
+            destination,
+            dry_run,
+        } => {
+            let opts = BulkOperationOptions {
+                dry_run,
+                ..Default::default()
+            };
+            tools.bulk_move(pattern, destination, Some(opts)).await
+        }
+        C::BulkDelete { pattern, dry_run } => {
+            let opts = BulkOperationOptions {
+                dry_run,
+                ..Default::default()
+            };
+            tools.bulk_delete(pattern, Some(opts)).await
+        }
+        C::LargeFiles { threshold_bytes } => tools.find_large_files(threshold_bytes).await,
+        C::Duplicates => tools.find_duplicates().await,
+
+        // diagnostics
+        C::Health => tools.health_check().await,
+        C::Cwd => tools.get_working_dir().await,
+        C::ListTools => Ok(list_tools_json()),
+    }
+}
+
+async fn dispatch_git(tools: &McpTools, cmd: GitCommand) -> ProtocolResult<serde_json::Value> {
+    use GitCommand as G;
+    match cmd {
+        G::Status => tools.git_status().await,
+        G::Diff { staged, base, paths } => {
+            let opts = GitDiffOptions {
+                paths,
+                staged,
+                base,
+                context: None,
+            };
+            tools.git_diff(opts).await
+        }
+        G::Log { limit, path } => tools.git_log(Some(limit), path).await,
+        G::Show { reference } => tools.git_show(reference).await,
+        G::Branches => tools.git_branch_list().await,
+        G::Blame { path, line } => tools.git_blame(path, line).await,
+        G::Add { paths } => tools.git_add(None, paths).await,
+        G::Commit {
+            message,
+            all,
+            amend,
+            no_verify,
+        } => {
+            tools
+                .git_commit(
+                    None,
+                    GitCommitOptions {
+                        message,
+                        all,
+                        amend,
+                        no_verify,
+                    },
+                )
+                .await
+        }
+        G::Checkout { target, create } => tools.git_checkout(None, target, create).await,
+        G::Reset {
+            target,
+            mode,
+            paths,
+        } => {
+            tools
+                .git_reset(
+                    None,
+                    GitResetOptions {
+                        target,
+                        mode: mode.into(),
+                        paths,
+                    },
+                )
+                .await
+        }
+        G::BranchCreate { name, start_point } => {
+            tools.git_branch_create(None, name, start_point).await
+        }
+        G::BranchDelete { name, force } => tools.git_branch_delete(None, name, force).await,
+        G::Stash {
+            action,
+            message,
+            include_untracked,
+        } => {
+            tools
+                .git_stash(
+                    None,
+                    GitStashOptions {
+                        action: action.into(),
+                        message,
+                        include_untracked,
+                    },
+                )
+                .await
+        }
+    }
+}
+
+async fn dispatch_json(tools: &McpTools, cmd: JsonCommand) -> ProtocolResult<serde_json::Value> {
+    use JsonCommand as J;
+    match cmd {
+        J::Get { path, json_path } => tools.json_get(path, json_path).await,
+        J::Set {
+            path,
+            json_path,
+            value,
+        } => {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&value).map_err(|e| box_str(&format!("invalid JSON value: {}", e)))?;
+            tools.json_set(path, json_path, parsed).await
+        }
+        J::Merge { path, updates } => {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&updates).map_err(|e| box_str(&format!("invalid JSON: {}", e)))?;
+            tools.json_merge(path, parsed).await
+        }
+    }
+}
+
+fn read_text_input(
+    file_arg: Option<String>,
+    inline: Option<String>,
+    label: &str,
+) -> ProtocolResult<String> {
+    if let Some(f) = file_arg {
+        if f == "-" {
+            return read_stdin_to_end();
+        }
+        return std::fs::read_to_string(&f)
+            .map_err(|e| box_str(&format!("read {}: {}", f, e)));
+    }
+    if let Some(c) = inline {
+        return Ok(c);
+    }
+    Err(box_str(&format!(
+        "{} required: pass --content or --{}-file (or `-` for stdin)",
+        label, label
+    )))
+}
+
+fn read_stdin_to_end() -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::Read;
+    let mut s = String::new();
+    std::io::stdin()
+        .read_to_string(&mut s)
+        .map_err(|e| box_str(&format!("read stdin: {}", e)))?;
+    Ok(s)
+}
+
+fn box_str(msg: &str) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::<dyn std::error::Error + Send + Sync>::from(msg.to_string())
+}
+
+#[allow(clippy::vec_init_then_push)]
+fn list_tools_json() -> serde_json::Value {
+    // Static list mirrors what the MCP server exposes. Useful for shell
+    // completion and discoverability.
+    let tools = [
+        ("read_file", "Read a file"),
+        ("write_file", "Write a file"),
+        ("edit_file", "Apply SEARCH/REPLACE blocks"),
+        ("delete_file", "Delete a file (idempotent)"),
+        ("move_file", "Move/rename a file"),
+        ("copy_file", "Copy a file"),
+        ("read_lines", "Read line range"),
+        ("head", "First N lines"),
+        ("tail", "Last N lines"),
+        ("read_range", "Read byte range"),
+        ("list_directory", "List directory entries"),
+        ("create_directory", "Create directory"),
+        ("tree", "Tree view"),
+        ("file_stats", "File metadata"),
+        ("list_files_recursive", "Recursive list with glob"),
+        ("find_in_file", "Single-file SIMD search"),
+        ("find_in_files", "Multi-file search"),
+        ("find_and_replace", "Refactor across files"),
+        ("diff_files", "Diff two files"),
+        ("semantic_search", "Tree-sitter symbol list"),
+        ("snapshot", "Snapshot a file"),
+        ("rollback", "Rollback to a hash"),
+        ("list_snapshots", "List file snapshots"),
+        ("create_workspace_snapshot", "Workspace snapshot"),
+        ("restore_workspace_snapshot", "Restore workspace"),
+        ("list_workspace_snapshots", "List workspace snapshots"),
+        ("exec", "Spawn a process (policy-gated)"),
+        ("which", "Locate binary on PATH"),
+        ("env_info", "Host / toolchain info"),
+        ("git_status", "Working tree status"),
+        ("git_diff", "Diff (read-only)"),
+        ("git_log", "Recent commits"),
+        ("git_show", "Show a ref"),
+        ("git_branch_list", "List branches"),
+        ("git_blame", "Blame a file"),
+        ("git_add", "Stage paths (gated)"),
+        ("git_commit", "Commit (gated)"),
+        ("git_checkout", "Switch branches (gated)"),
+        ("git_reset", "Reset (gated)"),
+        ("git_branch_create", "Create branch (gated)"),
+        ("git_branch_delete", "Delete branch (gated)"),
+        ("git_stash", "Stash ops (gated)"),
+        ("json_get", "JSONPath get"),
+        ("json_set", "JSONPath set"),
+        ("json_merge", "JSON merge"),
+        ("bulk_move", "Bulk move via glob (gated)"),
+        ("bulk_delete", "Bulk delete via glob (gated)"),
+        ("find_large_files", "Files over threshold"),
+        ("find_duplicates", "Duplicate-file groups"),
+        ("health_check", "Server health"),
+    ];
+    let arr: Vec<_> = tools
+        .iter()
+        .map(|(name, desc)| serde_json::json!({"name": name, "description": desc}))
+        .collect();
+    serde_json::json!({"tools": arr, "count": arr.len()})
+}
+
+fn emit(result: ProtocolResult<serde_json::Value>, fmt: OutputFormat) -> ExitCode {
+    match result {
+        Ok(v) => {
+            let payload = match fmt {
+                OutputFormat::Json => serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()),
+                OutputFormat::Pretty => {
+                    serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                }
+                OutputFormat::Plain => {
+                    let inner = v.get("data").cloned().unwrap_or(v);
+                    serde_json::to_string_pretty(&inner).unwrap_or_else(|_| inner.to_string())
+                }
+            };
+            println!("{}", payload);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let body = serde_json::json!({
+                "ok": false,
+                "error": e.to_string()
+            });
+            let payload = match fmt {
+                OutputFormat::Json => serde_json::to_string(&body).unwrap_or_default(),
+                _ => serde_json::to_string_pretty(&body).unwrap_or_default(),
+            };
+            eprintln!("{}", payload);
+            ExitCode::from(1)
+        }
+    }
+}

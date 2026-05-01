@@ -12,7 +12,9 @@ categories.workspace = true
 
 [dependencies]
 turboedit-core.workspace = true
+turbomcp.workspace = true
 turbomcp-protocol.workspace = true
+turbomcp-types = { path = "../../../turbomcp/crates/turbomcp-types" }
 tokio = { workspace = true, features = ["full", "io-util"] }
 anyhow.workspace = true
 thiserror.workspace = true

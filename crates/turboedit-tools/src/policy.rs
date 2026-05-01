@@ -1,0 +1,412 @@
+//! Permission policy engine for risky operations.
+//!
+//! Tools that mutate state outside the working directory or invoke external
+//! processes route through [`PolicyEngine::check`] before doing anything.
+//! Decisions come from three layers, in order:
+//!
+//! 1. **Auto-approve** — set when the operator is running in a non-interactive
+//!    environment (CI, batch jobs) and accepts every risk.
+//! 2. **Deny / allow lists** — exact name match against the binary or git
+//!    subcommand. Deny wins.
+//! 3. **Default policy** — `Allow`, `Deny`, or `Elicit`. `Elicit` asks the
+//!    user via MCP `elicitation/create` when the request carries a
+//!    bidirectional session; otherwise it falls back to `Deny`.
+
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
+use turbomcp::prelude::RequestContext;
+use turbomcp_types::{ElicitAction, ElicitResult};
+
+/// What the engine decided.
+#[derive(Debug, Clone)]
+pub enum PermissionDecision {
+    /// Action may proceed.
+    Allow,
+    /// Action must not proceed; carries a human-readable reason.
+    Deny(String),
+}
+
+impl PermissionDecision {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    pub fn deny_reason(&self) -> Option<&str> {
+        match self {
+            Self::Allow => None,
+            Self::Deny(r) => Some(r.as_str()),
+        }
+    }
+}
+
+/// A risk-bearing action the policy engine evaluates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Action {
+    /// Spawn a child process.
+    Exec {
+        command: String,
+        args: Vec<String>,
+        cwd: Option<String>,
+    },
+    /// Bulk-delete files matching a glob.
+    BulkDelete { pattern: String, count: usize },
+    /// Bulk-move files matching a glob.
+    BulkMove {
+        pattern: String,
+        destination: String,
+        count: usize,
+    },
+    /// Mutating git operation (commit, add, checkout, reset, branch -D, …).
+    GitWrite { operation: String, args: Vec<String> },
+    /// Catch-all for ad-hoc risky operations.
+    Destructive { description: String },
+}
+
+impl Action {
+    /// One-line, human-readable summary used in elicitation prompts.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Exec { command, args, cwd } => {
+                let argline = if args.is_empty() {
+                    command.clone()
+                } else {
+                    format!("{} {}", command, args.join(" "))
+                };
+                match cwd {
+                    Some(c) => format!("Run `{}` (cwd: {})", argline, c),
+                    None => format!("Run `{}`", argline),
+                }
+            }
+            Self::BulkDelete { pattern, count } => {
+                format!("Delete {} file(s) matching `{}`", count, pattern)
+            }
+            Self::BulkMove {
+                pattern,
+                destination,
+                count,
+            } => format!(
+                "Move {} file(s) matching `{}` to `{}`",
+                count, pattern, destination
+            ),
+            Self::GitWrite { operation, args } => {
+                if args.is_empty() {
+                    format!("git {}", operation)
+                } else {
+                    format!("git {} {}", operation, args.join(" "))
+                }
+            }
+            Self::Destructive { description } => description.clone(),
+        }
+    }
+
+    /// The "kind" the engine matches against allow/deny lists.
+    /// For `Exec` this is the binary basename; for `GitWrite` it's the
+    /// subcommand. For everything else it's the variant tag.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Exec { command, .. } => Path::new(command)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(command)
+                .to_string(),
+            Self::GitWrite { operation, .. } => format!("git:{}", operation),
+            Self::BulkDelete { .. } => "bulk_delete".into(),
+            Self::BulkMove { .. } => "bulk_move".into(),
+            Self::Destructive { .. } => "destructive".into(),
+        }
+    }
+}
+
+/// Default decision when no list matches.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultPolicy {
+    Allow,
+    Deny,
+    Elicit,
+}
+
+/// Configuration for the permission policy engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyConfig {
+    /// Default decision when nothing else applies.
+    pub default: DefaultPolicy,
+    /// Action keys (see [`Action::key`]) that are always permitted.
+    pub allowlist: Vec<String>,
+    /// Action keys that are always denied. Wins over `allowlist`.
+    pub denylist: Vec<String>,
+    /// Bypass the policy entirely (use only in trusted automation).
+    pub auto_approve: bool,
+    /// Elicitation timeout in seconds (0 = no timeout).
+    pub elicit_timeout_secs: u64,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            default: DefaultPolicy::Elicit,
+            allowlist: default_allowlist(),
+            denylist: default_denylist(),
+            auto_approve: false,
+            elicit_timeout_secs: 120,
+        }
+    }
+}
+
+/// Common dev tools we let through without prompting. Edit through config —
+/// these are conservative defaults that cover the typical Rust / JS / Python
+/// / Go / build workflows.
+fn default_allowlist() -> Vec<String> {
+    [
+        // Rust
+        "cargo", "rustc", "rustfmt", "clippy", "rustup",
+        // JS/TS
+        "node", "npm", "pnpm", "yarn", "bun", "tsc", "eslint", "prettier",
+        // Python
+        "python", "python3", "pip", "pip3", "pytest", "ruff", "mypy", "black", "uv",
+        // Go
+        "go", "gofmt", "golangci-lint",
+        // Java/Kotlin
+        "javac", "java", "gradle", "mvn",
+        // Build / make
+        "make", "cmake", "bazel", "buck",
+        // Read-only inspection
+        "ls", "pwd", "echo", "cat", "head", "tail", "wc", "file", "stat",
+        "find", "grep", "rg", "fd", "tree", "which", "type",
+        // Git read ops only — writes are GitWrite which is gated separately
+        "git",
+        // Container/runtime read ops
+        "docker", "podman", "kubectl",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_denylist() -> Vec<String> {
+    [
+        // Filesystem destruction — prefer the typed tools
+        "rm", "rmdir", "dd", "shred", "mkfs", "fdisk", "diskutil",
+        // Privilege escalation
+        "sudo", "doas", "su", "runas",
+        // System control
+        "shutdown", "reboot", "halt", "poweroff", "init",
+        // Networking with side effects
+        "iptables", "ufw", "pfctl",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// Engine that evaluates an [`Action`] against a [`PolicyConfig`] and, when
+/// configured, asks the connected MCP client for explicit user approval.
+#[derive(Debug, Clone)]
+pub struct PolicyEngine {
+    config: Arc<RwLock<PolicyConfig>>,
+}
+
+impl Default for PolicyEngine {
+    fn default() -> Self {
+        Self::new(PolicyConfig::default())
+    }
+}
+
+impl PolicyEngine {
+    pub fn new(config: PolicyConfig) -> Self {
+        Self {
+            config: Arc::new(RwLock::new(config)),
+        }
+    }
+
+    /// Snapshot the current config (useful for `health_check`).
+    pub fn snapshot(&self) -> PolicyConfig {
+        self.config.read().expect("policy lock poisoned").clone()
+    }
+
+    /// Replace the config wholesale.
+    pub fn set_config(&self, cfg: PolicyConfig) {
+        *self.config.write().expect("policy lock poisoned") = cfg;
+    }
+
+    /// Decide whether `action` may proceed.
+    ///
+    /// Pass `Some(ctx)` from a tool body so the engine can fall back to
+    /// elicitation. Pass `None` from CLI / direct invocations — those run
+    /// with the static allow/deny rules and the default policy only.
+    pub async fn check(
+        &self,
+        ctx: Option<&RequestContext>,
+        action: &Action,
+    ) -> PermissionDecision {
+        let config = self.snapshot();
+
+        if config.auto_approve {
+            return PermissionDecision::Allow;
+        }
+
+        let key = action.key();
+
+        if config.denylist.iter().any(|d| d == &key) {
+            return PermissionDecision::Deny(format!(
+                "`{}` is on the denylist; use a typed turboedit tool instead",
+                key
+            ));
+        }
+
+        if config.allowlist.iter().any(|a| a == &key) {
+            return PermissionDecision::Allow;
+        }
+
+        match config.default {
+            DefaultPolicy::Allow => PermissionDecision::Allow,
+            DefaultPolicy::Deny => PermissionDecision::Deny(format!(
+                "`{}` is not on the allowlist and the default policy is `deny`",
+                key
+            )),
+            DefaultPolicy::Elicit => self.elicit(ctx, action).await,
+        }
+    }
+
+    /// Ask the user via MCP elicitation. If no session is attached (e.g. CLI
+    /// invocation, stateless HTTP), fall back to a deny.
+    async fn elicit(&self, ctx: Option<&RequestContext>, action: &Action) -> PermissionDecision {
+        let Some(ctx) = ctx else {
+            return PermissionDecision::Deny(
+                "No session available for permission elicitation; configure allowlist or set --auto-approve".into(),
+            );
+        };
+        if !ctx.has_session() {
+            return PermissionDecision::Deny(
+                "Transport does not support bidirectional elicitation; configure allowlist or set --auto-approve".into(),
+            );
+        }
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "approve": {
+                    "type": "boolean",
+                    "title": "Approve",
+                    "description": "Allow this action to proceed?"
+                }
+            },
+            "required": ["approve"]
+        });
+        let message = format!(
+            "TurboEdit needs permission to: {}\n\nApprove?",
+            action.describe()
+        );
+
+        match ctx.elicit_form(message, schema).await {
+            Ok(ElicitResult { action: act, content, .. }) => match act {
+                ElicitAction::Accept => {
+                    let approved = content
+                        .as_ref()
+                        .and_then(|c| c.get("approve"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if approved {
+                        PermissionDecision::Allow
+                    } else {
+                        PermissionDecision::Deny("User declined".into())
+                    }
+                }
+                ElicitAction::Decline => PermissionDecision::Deny("User declined".into()),
+                ElicitAction::Cancel => PermissionDecision::Deny("User cancelled".into()),
+            },
+            Err(e) => PermissionDecision::Deny(format!(
+                "Permission request failed: {}; configure allowlist or --auto-approve",
+                e
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn allowlisted_command_passes() {
+        let engine = PolicyEngine::default();
+        let action = Action::Exec {
+            command: "/usr/bin/cargo".into(),
+            args: vec!["build".into()],
+            cwd: None,
+        };
+        assert!(engine.check(None, &action).await.is_allowed());
+    }
+
+    #[tokio::test]
+    async fn denylisted_command_blocked() {
+        let engine = PolicyEngine::default();
+        let action = Action::Exec {
+            command: "rm".into(),
+            args: vec!["-rf".into(), "/".into()],
+            cwd: None,
+        };
+        let d = engine.check(None, &action).await;
+        assert!(!d.is_allowed());
+        assert!(d.deny_reason().unwrap().contains("denylist"));
+    }
+
+    #[tokio::test]
+    async fn unknown_command_denied_without_session() {
+        let engine = PolicyEngine::default();
+        let action = Action::Exec {
+            command: "totally-unknown-binary".into(),
+            args: vec![],
+            cwd: None,
+        };
+        assert!(!engine.check(None, &action).await.is_allowed());
+    }
+
+    #[tokio::test]
+    async fn auto_approve_overrides_denylist() {
+        let mut cfg = PolicyConfig::default();
+        cfg.auto_approve = true;
+        let engine = PolicyEngine::new(cfg);
+        let action = Action::Exec {
+            command: "rm".into(),
+            args: vec![],
+            cwd: None,
+        };
+        assert!(engine.check(None, &action).await.is_allowed());
+    }
+
+    #[tokio::test]
+    async fn default_allow_lets_unknown_through() {
+        let mut cfg = PolicyConfig::default();
+        cfg.default = DefaultPolicy::Allow;
+        let engine = PolicyEngine::new(cfg);
+        let action = Action::Exec {
+            command: "anything".into(),
+            args: vec![],
+            cwd: None,
+        };
+        assert!(engine.check(None, &action).await.is_allowed());
+    }
+
+    #[test]
+    fn action_key_for_exec_is_basename() {
+        let a = Action::Exec {
+            command: "/usr/local/bin/cargo".into(),
+            args: vec![],
+            cwd: None,
+        };
+        assert_eq!(a.key(), "cargo");
+    }
+
+    #[test]
+    fn action_key_for_git_write_includes_op() {
+        let a = Action::GitWrite {
+            operation: "commit".into(),
+            args: vec![],
+        };
+        assert_eq!(a.key(), "git:commit");
+    }
+}

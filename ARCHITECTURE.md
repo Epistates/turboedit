@@ -34,7 +34,7 @@ TurboEdit is an LLM-optimized file editing MCP server built with **best-in-class
 - **Usage**: Detect ambiguous matches (multiple occurrences)
 - **Crate**: `stringzilla = "3"`
 
-### 3. Semantic Code Analysis (NEW in v0.2.0)
+### 3. Semantic Code Analysis (NEW in v0.3.0)
 
 #### **tree-sitter** - AST-Based Analysis
 - **Purpose**: Incremental parsing and semantic code understanding
@@ -56,7 +56,7 @@ TurboEdit is an LLM-optimized file editing MCP server built with **best-in-class
 - **Usage**: Apply patches, reverse patches for rollback
 - **Crate**: `dissimilar = "1"`
 
-### 5. Git Integration (Modernized in v0.2.0)
+### 5. Git Integration (Modernized in v0.3.0)
 
 #### **gix** - Native Git Integration
 - **Purpose**: High-performance repository status and navigation
@@ -70,7 +70,7 @@ TurboEdit is an LLM-optimized file editing MCP server built with **best-in-class
 - **Purpose**: High-performance Model Context Protocol infrastructure
 - **Why**: Native Rust, SIMD JSON parsing, advanced transport support
 - **Usage**: Server lifecycle, tool registration, and communication
-- **Crate**: `turbomcp = "3.0"`
+- **Crate**: `turbomcp = "3.0.7"`
 
 ### 7. Persistent Snapshot Storage
 
@@ -114,7 +114,7 @@ TurboEdit is an LLM-optimized file editing MCP server built with **best-in-class
 
 ---
 
-## Key Improvements in v0.2.0
+## Key Improvements in v0.3.0
 
 ### 1. Semantic Navigation
 Tree-sitter integration enables LLMs to "see" code structure without reading the whole file. `semantic_search` provides a structured list of functions, classes, and structs with precise line ranges.

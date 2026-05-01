@@ -1,0 +1,532 @@
+//! Persistent snapshot storage backed by SQLite (WAL mode).
+//!
+//! Two flavors of snapshots are managed in a single DB:
+//!
+//! - **File snapshots** — `(file_path, content_hash) → content` for rollback.
+//! - **Workspace snapshots** — labeled bundles of `(file_path, content_hash)`
+//!   tuples, used as save points before risky multi-file refactors.
+//!
+//! The store is wrapped in `Arc<Mutex<Connection>>` so it can be cheaply
+//! cloned into `tokio::task::spawn_blocking` calls (SQLite I/O is sync).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rusqlite::{Connection, params};
+use tracing::debug;
+
+use turboedit_core::{Error, Result, SnapshotInfo, compute_hash};
+
+/// Persistent snapshot storage using SQLite with WAL mode.
+///
+/// Cheaply cloneable — the inner `Connection` is shared via `Arc<Mutex<…>>`.
+#[derive(Clone)]
+pub struct SnapshotStore {
+    conn: Arc<std::sync::Mutex<Connection>>,
+}
+
+impl SnapshotStore {
+    /// Create or open a snapshot database.
+    pub fn new(db_path: &Path, wal_mode: bool) -> Result<Self> {
+        let conn = Connection::open(db_path).map_err(|e| {
+            Error::Other(format!(
+                "Failed to open snapshot database at {:?}: {}",
+                db_path, e
+            ))
+        })?;
+
+        if wal_mode {
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+                .map_err(|e| Error::Other(format!("Failed to enable WAL mode: {}", e)))?;
+        }
+
+        Self::create_schema(&conn)?;
+        Ok(Self {
+            conn: Arc::new(std::sync::Mutex::new(conn)),
+        })
+    }
+
+    /// Create an in-memory snapshot store (for tests).
+    pub fn in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| Error::Other(format!("Failed to create in-memory database: {}", e)))?;
+        Self::create_schema(&conn)?;
+        Ok(Self {
+            conn: Arc::new(std::sync::Mutex::new(conn)),
+        })
+    }
+
+    fn create_schema(conn: &Connection) -> Result<()> {
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_path TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                content TEXT NOT NULL,
+                message TEXT,
+                timestamp INTEGER NOT NULL,
+                UNIQUE(file_path, hash)
+            )",
+            [],
+        )
+        .map_err(|e| Error::Other(format!("Failed to create snapshots table: {}", e)))?;
+
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS workspace_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace_hash TEXT NOT NULL UNIQUE,
+                message TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                file_count INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| Error::Other(format!("Failed to create workspace_snapshots table: {}", e)))?;
+
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS workspace_snapshot_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace_hash TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                FOREIGN KEY(workspace_hash) REFERENCES workspace_snapshots(workspace_hash)
+            )",
+            [],
+        )
+        .map_err(|e| {
+            Error::Other(format!(
+                "Failed to create workspace_snapshot_files table: {}",
+                e
+            ))
+        })?;
+
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_snapshots_file_path ON snapshots(file_path)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_snapshots_hash ON snapshots(hash)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workspace_files_hash ON workspace_snapshot_files(workspace_hash)",
+            [],
+        );
+        Ok(())
+    }
+
+    fn now_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_else(|_| {
+                tracing::warn!("System clock before Unix epoch, using timestamp 0");
+                std::time::Duration::ZERO
+            })
+            .as_secs() as i64
+    }
+
+    // ==================== File snapshots ====================
+
+    pub fn save_snapshot(
+        &self,
+        file_path: &str,
+        content: &str,
+        message: Option<&str>,
+    ) -> Result<String> {
+        let hash = compute_hash(content);
+        let timestamp = Self::now_secs();
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        conn.execute(
+                "INSERT OR REPLACE INTO snapshots (file_path, hash, content, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![file_path, hash, content, message, timestamp],
+            )
+            .map_err(|e| Error::Other(format!("Failed to save snapshot: {}", e)))?;
+
+        Ok(hash)
+    }
+
+    pub fn get_snapshot(&self, file_path: &str, hash: &str) -> Result<String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let content: String = conn
+            .query_row(
+                "SELECT content FROM snapshots WHERE file_path = ?1 AND hash = ?2",
+                params![file_path, hash],
+                |row| row.get(0),
+            )
+            .map_err(|_| Error::SnapshotNotFound(hash.to_string()))?;
+        Ok(content)
+    }
+
+    pub fn list_snapshots(&self, file_path: &str) -> Result<Vec<SnapshotInfo>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let mut stmt = conn
+            .prepare("SELECT hash, message, timestamp FROM snapshots WHERE file_path = ?1 ORDER BY timestamp DESC")
+            .map_err(|e| Error::Other(format!("Failed to prepare statement: {}", e)))?;
+
+        let snapshots = stmt
+            .query_map(params![file_path], |row| {
+                let hash: String = row.get(0)?;
+                let message: Option<String> = row.get(1)?;
+                let timestamp_secs: i64 = row.get(2)?;
+                let timestamp =
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(timestamp_secs as u64);
+                Ok(SnapshotInfo {
+                    hash,
+                    message,
+                    timestamp,
+                })
+            })
+            .map_err(|e| Error::Other(format!("Failed to query snapshots: {}", e)))?;
+
+        snapshots
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Other(format!("Failed to collect snapshots: {}", e)))
+    }
+
+    pub fn clear_snapshots(&self, file_path: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        conn.execute(
+            "DELETE FROM snapshots WHERE file_path = ?1",
+            params![file_path],
+        )
+        .map_err(|e| Error::Other(format!("Failed to clear snapshots: {}", e)))?;
+        Ok(())
+    }
+
+    // ==================== Workspace snapshots ====================
+
+    pub fn save_workspace_snapshot(
+        &self,
+        workspace_hash: &str,
+        message: &str,
+        file_hashes: &[(String, String)], // (file_path, file_hash)
+    ) -> Result<()> {
+        let timestamp = Self::now_secs();
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        conn.execute(
+                "INSERT INTO workspace_snapshots (workspace_hash, message, timestamp, file_count) VALUES (?1, ?2, ?3, ?4)",
+                params![workspace_hash, message, timestamp, file_hashes.len() as i64],
+            )
+            .map_err(|e| Error::Other(format!("Failed to save workspace snapshot: {}", e)))?;
+
+        for (file_path, file_hash) in file_hashes {
+            conn.execute(
+                    "INSERT INTO workspace_snapshot_files (workspace_hash, file_path, file_hash) VALUES (?1, ?2, ?3)",
+                    params![workspace_hash, file_path, file_hash],
+                )
+                .map_err(|e| Error::Other(format!("Failed to save workspace file: {}", e)))?;
+        }
+        Ok(())
+    }
+
+    pub fn get_workspace_snapshot_files(
+        &self,
+        workspace_hash: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT file_path, file_hash FROM workspace_snapshot_files WHERE workspace_hash = ?1",
+            )
+            .map_err(|e| Error::Other(format!("Failed to prepare statement: {}", e)))?;
+
+        let files = stmt
+            .query_map(params![workspace_hash], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| Error::Other(format!("Failed to query workspace files: {}", e)))?;
+
+        files
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Other(format!("Failed to collect workspace files: {}", e)))
+    }
+
+    pub fn list_workspace_snapshots(&self) -> Result<Vec<WorkspaceSnapshotMeta>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let mut stmt = conn
+            .prepare("SELECT workspace_hash, message, timestamp, file_count FROM workspace_snapshots ORDER BY timestamp DESC")
+            .map_err(|e| Error::Other(format!("Failed to prepare statement: {}", e)))?;
+
+        let snapshots = stmt
+            .query_map([], |row| {
+                Ok(WorkspaceSnapshotMeta {
+                    hash: row.get(0)?,
+                    message: row.get(1)?,
+                    timestamp: row.get(2)?,
+                    file_count: row.get(3)?,
+                })
+            })
+            .map_err(|e| Error::Other(format!("Failed to query workspace snapshots: {}", e)))?;
+
+        snapshots
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Other(format!("Failed to collect workspace snapshots: {}", e)))
+    }
+
+    // ==================== Async wrappers ====================
+    // These offload SQLite I/O to the blocking thread pool so they don't
+    // stall the async runtime.
+
+    pub async fn save_snapshot_async(
+        &self,
+        file_path: String,
+        content: String,
+        message: Option<String>,
+    ) -> Result<String> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            this.save_snapshot(&file_path, &content, message.as_deref())
+        })
+        .await
+        .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    pub async fn get_snapshot_async(&self, file_path: String, hash: String) -> Result<String> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.get_snapshot(&file_path, &hash))
+            .await
+            .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    pub async fn list_snapshots_async(&self, file_path: String) -> Result<Vec<SnapshotInfo>> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.list_snapshots(&file_path))
+            .await
+            .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    pub async fn clear_snapshots_async(&self, file_path: String) -> Result<()> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.clear_snapshots(&file_path))
+            .await
+            .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    pub async fn save_workspace_snapshot_async(
+        &self,
+        workspace_hash: String,
+        message: String,
+        file_hashes: Vec<(String, String)>,
+    ) -> Result<()> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            this.save_workspace_snapshot(&workspace_hash, &message, &file_hashes)
+        })
+        .await
+        .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    pub async fn get_workspace_snapshot_files_async(
+        &self,
+        workspace_hash: String,
+    ) -> Result<Vec<(String, String)>> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.get_workspace_snapshot_files(&workspace_hash))
+            .await
+            .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    pub async fn list_workspace_snapshots_async(&self) -> Result<Vec<WorkspaceSnapshotMeta>> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.list_workspace_snapshots())
+            .await
+            .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    // ==================== Expiration policy ====================
+
+    pub fn purge_by_age(&self, max_age_secs: u64) -> Result<usize> {
+        if max_age_secs == 0 {
+            return Ok(0);
+        }
+        let cutoff = Self::now_secs() - max_age_secs as i64;
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM snapshots WHERE timestamp < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| Error::Other(format!("Failed to purge old snapshots: {}", e)))?;
+
+        debug!(
+            "Purged {} snapshots older than {} seconds",
+            deleted, max_age_secs
+        );
+        Ok(deleted)
+    }
+
+    pub fn purge_per_file_limit(&self, max_per_file: usize) -> Result<usize> {
+        if max_per_file == 0 {
+            return Ok(0);
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT file_path FROM snapshots")
+            .map_err(|e| Error::Other(format!("Failed to prepare statement: {}", e)))?;
+        let file_paths: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| Error::Other(format!("Failed to query file paths: {}", e)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let mut total_deleted = 0;
+
+        for file_path in file_paths {
+            let deleted = conn
+                .execute(
+                    "DELETE FROM snapshots WHERE file_path = ?1 AND id NOT IN (
+                    SELECT id FROM snapshots WHERE file_path = ?1
+                    ORDER BY timestamp DESC LIMIT ?2
+                )",
+                    params![file_path, max_per_file as i64],
+                )
+                .map_err(|e| Error::Other(format!("Failed to purge excess snapshots: {}", e)))?;
+            total_deleted += deleted;
+        }
+
+        debug!(
+            "Purged {} excess snapshots (limit: {} per file)",
+            total_deleted, max_per_file
+        );
+        Ok(total_deleted)
+    }
+
+    pub fn purge_total_limit(&self, max_total: usize) -> Result<usize> {
+        if max_total == 0 {
+            return Ok(0);
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+
+        let deleted = conn
+            .execute(
+                "DELETE FROM snapshots WHERE id NOT IN (
+                SELECT id FROM snapshots ORDER BY timestamp DESC LIMIT ?1
+            )",
+                params![max_total as i64],
+            )
+            .map_err(|e| Error::Other(format!("Failed to purge excess total snapshots: {}", e)))?;
+
+        debug!(
+            "Purged {} excess total snapshots (limit: {})",
+            deleted, max_total
+        );
+        Ok(deleted)
+    }
+
+    pub fn run_expiration_policy(
+        &self,
+        max_age_secs: u64,
+        max_per_file: usize,
+        max_total: usize,
+    ) -> Result<usize> {
+        let mut total = 0;
+        total += self.purge_by_age(max_age_secs)?;
+        total += self.purge_per_file_limit(max_per_file)?;
+        total += self.purge_total_limit(max_total)?;
+        Ok(total)
+    }
+
+    pub async fn run_expiration_policy_async(
+        &self,
+        max_age_secs: u64,
+        max_per_file: usize,
+        max_total: usize,
+    ) -> Result<usize> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            this.run_expiration_policy(max_age_secs, max_per_file, max_total)
+        })
+        .await
+        .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    pub fn snapshot_count(&self) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM snapshots", [], |row| row.get(0))
+            .map_err(|e| Error::Other(format!("Failed to count snapshots: {}", e)))?;
+        Ok(count as usize)
+    }
+
+    pub fn storage_size(&self) -> Result<u64> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let size: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM snapshots",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::Other(format!("Failed to calculate storage size: {}", e)))?;
+        Ok(size as u64)
+    }
+}
+
+/// Metadata for a workspace snapshot row.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceSnapshotMeta {
+    pub hash: String,
+    pub message: String,
+    pub timestamp: i64,
+    pub file_count: i64,
+}
+
+/// Snapshot storage statistics.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotStats {
+    pub total_count: usize,
+    pub storage_size_bytes: u64,
+    pub max_age_secs: u64,
+    pub max_per_file: usize,
+    pub max_total: usize,
+}
+
+/// Result of snapshot store initialization.
+#[derive(Debug, Clone)]
+pub enum SnapshotStoreStatus {
+    Persistent(PathBuf),
+    InMemory(String),
+    Disabled,
+}

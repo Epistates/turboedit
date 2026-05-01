@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use turboedit_tools::{FileTools, McpTools, ProtocolResult};
+use turboedit_tools::{
+    ExecOptions, FileTools, GitCommitOptions, GitDiffOptions, GitResetOptions, GitStashOptions,
+    McpTools, PolicyConfig, ProtocolResult,
+};
 use turbomcp::prelude::*;
 
 /// Convert ProtocolResult<Value> to McpResult<Value>
@@ -20,10 +23,18 @@ pub struct TurboEditServer {
 }
 
 impl TurboEditServer {
-    /// Create new server with specified working directory
+    /// Create new server with specified working directory and default policy.
     pub fn new(working_dir: impl AsRef<std::path::Path>) -> Self {
+        Self::with_policy(working_dir, PolicyConfig::default())
+    }
+
+    /// Create new server with a specific policy configuration.
+    pub fn with_policy(
+        working_dir: impl AsRef<std::path::Path>,
+        policy: PolicyConfig,
+    ) -> Self {
         let file_tools = FileTools::new(working_dir);
-        let mcp_tools = McpTools::new(file_tools);
+        let mcp_tools = McpTools::with_policy(file_tools, policy);
         Self {
             mcp_tools: Arc::new(RwLock::new(mcp_tools)),
         }
@@ -48,7 +59,7 @@ impl Default for TurboEditServer {
 
 #[turbomcp::server(
     name = "turboedit",
-    version = "0.2.0"
+    version = "0.3.0"
 )]
 #[allow(non_snake_case)]
 impl TurboEditServer {
@@ -512,6 +523,274 @@ impl TurboEditServer {
     async fn turboedit__git_status(&self) -> McpResult<serde_json::Value> {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.git_status().await)
+    }
+
+    // ==================== COMMAND EXECUTION ====================
+
+    /// Run an arbitrary command. Routes through the permission policy: common
+    /// dev binaries (cargo, pnpm, python, go, git, …) auto-allow, denylisted
+    /// commands fail closed, everything else asks the user via MCP elicitation.
+    #[tool(
+        description = "Execute a process and capture stdout/stderr. Routes through the permission policy — risky commands prompt the user via MCP elicitation. Use for running tests, builds, linters, scripts. Args: command (binary), argv (positional args, e.g. [\"build\", \"--release\"]), options (cwd/env/stdin/timeout_secs/output_cap_bytes)"
+    )]
+    async fn turboedit__exec(
+        &self,
+        ctx: &RequestContext,
+        command: String,
+        argv: Vec<String>,
+        options: Option<serde_json::Value>,
+    ) -> McpResult<serde_json::Value> {
+        let opts: ExecOptions = options
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| McpError::invalid_params(format!("invalid options: {}", e)))?
+            .unwrap_or_default();
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.exec(Some(ctx), command, argv, opts).await)
+    }
+
+    /// Locate a binary on PATH. Read-only — never prompts.
+    #[tool(
+        description = "Locate a binary on PATH. Returns its absolute path or `found: false`. Read-only, no permission prompt."
+    )]
+    async fn turboedit__which(&self, command: String) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.which(command).await)
+    }
+
+    /// Snapshot of host OS, shell, PATH, and detected toolchain versions.
+    #[tool(
+        description = "Report OS, architecture, shell, PATH entries, and detected toolchain versions (rustc/cargo/node/python/go/git/docker). Read-only, no permission prompt. Useful at session start to know what's available."
+    )]
+    async fn turboedit__env_info(&self) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.env_info().await)
+    }
+
+    // ==================== PARTIAL READS (large files) ====================
+
+    /// Read a 1-indexed inclusive line range. Memory-efficient.
+    #[tool(
+        description = "Read lines [start_line, end_line] (1-indexed, inclusive) from a file without loading the rest. Use for files too large to read whole."
+    )]
+    async fn turboedit__read_lines(
+        &self,
+        path: String,
+        start_line: usize,
+        end_line: Option<usize>,
+    ) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.read_lines(path, start_line, end_line).await)
+    }
+
+    /// First N lines of a file.
+    #[tool(
+        description = "Read the first N lines of a file. Memory-efficient — streams from start."
+    )]
+    async fn turboedit__head(&self, path: String, lines: usize) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.head(path, lines).await)
+    }
+
+    /// Last N lines of a file (efficient — seeks from end).
+    #[tool(
+        description = "Read the last N lines of a file. Memory-efficient — seeks from end. Use for log tails."
+    )]
+    async fn turboedit__tail(&self, path: String, lines: usize) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.tail(path, lines).await)
+    }
+
+    /// Read a byte range from a file.
+    #[tool(
+        description = "Read a byte range [start, end) from a file. `end` defaults to file size. Returns the slice as UTF-8 (lossy at boundaries)."
+    )]
+    async fn turboedit__read_range(
+        &self,
+        path: String,
+        start: u64,
+        end: Option<u64>,
+    ) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.read_range(path, start, end).await)
+    }
+
+    // ==================== GIT READ TOOLS (no permission) ====================
+
+    /// Generate a unified diff. Read-only.
+    #[tool(
+        description = "Generate `git diff`. Options: paths (limit to specific files), staged (true for `--staged`), base (compare against ref), context (lines of context). Read-only — no permission prompt."
+    )]
+    async fn turboedit__git_diff(
+        &self,
+        options: Option<serde_json::Value>,
+    ) -> McpResult<serde_json::Value> {
+        let opts: GitDiffOptions = options
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| McpError::invalid_params(format!("invalid options: {}", e)))?
+            .unwrap_or_default();
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.git_diff(opts).await)
+    }
+
+    /// `git log` — recent commits.
+    #[tool(
+        description = "Recent commits via `git log`. Returns hash, short_hash, author, ISO date, subject. Read-only."
+    )]
+    async fn turboedit__git_log(
+        &self,
+        limit: Option<usize>,
+        path: Option<String>,
+    ) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.git_log(limit, path).await)
+    }
+
+    /// `git show REF` — show a specific commit / object.
+    #[tool(
+        description = "`git show REF` — full commit message + diff for a single revision. Read-only."
+    )]
+    async fn turboedit__git_show(&self, reference: String) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.git_show(reference).await)
+    }
+
+    /// List local & remote branches.
+    #[tool(description = "List all local & remote branches with current-marker. Read-only.")]
+    async fn turboedit__git_branch_list(&self) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.git_branch_list().await)
+    }
+
+    /// `git blame` — line attribution for a file.
+    #[tool(
+        description = "`git blame` for a path. Optional `line` restricts output to a single line. Read-only."
+    )]
+    async fn turboedit__git_blame(
+        &self,
+        path: String,
+        line: Option<u32>,
+    ) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.git_blame(path, line).await)
+    }
+
+    // ==================== GIT WRITE TOOLS (policy-gated) ====================
+
+    /// `git add` — stage paths.
+    #[tool(
+        description = "`git add PATHS` — stage files. Routes through the permission policy as a GitWrite action."
+    )]
+    async fn turboedit__git_add(
+        &self,
+        ctx: &RequestContext,
+        paths: Vec<String>,
+    ) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.git_add(Some(ctx), paths).await)
+    }
+
+    /// `git commit -m MESSAGE`. Honors hooks unless options.no_verify=true.
+    #[tool(
+        description = "`git commit` with message. Options: message (required), all (commit -a), amend, no_verify. Policy-gated. NEVER pass no_verify=true unless the operator explicitly asked."
+    )]
+    async fn turboedit__git_commit(
+        &self,
+        ctx: &RequestContext,
+        options: serde_json::Value,
+    ) -> McpResult<serde_json::Value> {
+        let opts: GitCommitOptions = serde_json::from_value(options)
+            .map_err(|e| McpError::invalid_params(format!("invalid options: {}", e)))?;
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.git_commit(Some(ctx), opts).await)
+    }
+
+    /// `git checkout TARGET` (with optional `-b` create).
+    #[tool(
+        description = "Switch branches / files. With create=true, creates a new branch (`git checkout -b TARGET`). Policy-gated."
+    )]
+    async fn turboedit__git_checkout(
+        &self,
+        ctx: &RequestContext,
+        target: String,
+        create: Option<bool>,
+    ) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(
+            tools
+                .git_checkout(Some(ctx), target, create.unwrap_or(false))
+                .await,
+        )
+    }
+
+    /// `git reset` — soft / mixed / hard, optionally path-scoped.
+    #[tool(
+        description = "`git reset`. Options: target (default HEAD), mode (soft|mixed|hard), paths (path-scoped reset). Hard resets DESTROY working-tree changes — always policy-gated."
+    )]
+    async fn turboedit__git_reset(
+        &self,
+        ctx: &RequestContext,
+        options: Option<serde_json::Value>,
+    ) -> McpResult<serde_json::Value> {
+        let opts: GitResetOptions = options
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| McpError::invalid_params(format!("invalid options: {}", e)))?
+            .unwrap_or(GitResetOptions {
+                target: None,
+                mode: turboedit_tools::GitResetMode::Mixed,
+                paths: vec![],
+            });
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.git_reset(Some(ctx), opts).await)
+    }
+
+    /// Create a branch.
+    #[tool(
+        description = "Create a branch (`git branch NAME [START_POINT]`). Policy-gated. Does NOT switch — pair with git_checkout if you want that."
+    )]
+    async fn turboedit__git_branch_create(
+        &self,
+        ctx: &RequestContext,
+        name: String,
+        start_point: Option<String>,
+    ) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.git_branch_create(Some(ctx), name, start_point).await)
+    }
+
+    /// Delete a branch.
+    #[tool(
+        description = "Delete a branch. With force=true uses `-D` (force delete unmerged). Policy-gated."
+    )]
+    async fn turboedit__git_branch_delete(
+        &self,
+        ctx: &RequestContext,
+        name: String,
+        force: Option<bool>,
+    ) -> McpResult<serde_json::Value> {
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(
+            tools
+                .git_branch_delete(Some(ctx), name, force.unwrap_or(false))
+                .await,
+        )
+    }
+
+    /// `git stash` — push/pop/apply/drop/list.
+    #[tool(
+        description = "`git stash` operations. Options: action (push|pop|apply|drop|list), message (push only), include_untracked (push only). All except list are policy-gated."
+    )]
+    async fn turboedit__git_stash(
+        &self,
+        ctx: &RequestContext,
+        options: serde_json::Value,
+    ) -> McpResult<serde_json::Value> {
+        let opts: GitStashOptions = serde_json::from_value(options)
+            .map_err(|e| McpError::invalid_params(format!("invalid options: {}", e)))?;
+        let tools = self.mcp_tools.read().await;
+        protocol_to_mcp(tools.git_stash(Some(ctx), opts).await)
     }
 
     // ==================== SERVER HEALTH ====================

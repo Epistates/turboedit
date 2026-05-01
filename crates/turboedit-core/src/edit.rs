@@ -242,7 +242,7 @@ impl EditEngine {
             return vec![0]; // Empty search matches at start
         }
 
-        use stringzilla::StringZilla;
+        use stringzilla::stringzilla::StringZillableBinary;
 
         let mut positions = Vec::new();
         let mut offset = 0;
@@ -894,7 +894,7 @@ enum ParseState {
 pub fn compute_hash(content: &str) -> String {
     let normalized: String = content.nfc().collect();
     let hash = Sha256::digest(normalized.as_bytes());
-    format!("{:x}", hash)
+    hash.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 /// Snapshot for history/rollback
