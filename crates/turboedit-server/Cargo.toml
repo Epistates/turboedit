@@ -6,21 +6,19 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "MCP server for LLM-optimized file editing with SEARCH/REPLACE blocks"
 keywords.workspace = true
 categories.workspace = true
-readme = "../../README.md"
+description.workspace = true
+readme.workspace = true
+publish.workspace = true
 
 [dependencies]
 turboedit-core.workspace = true
 turboedit-tools.workspace = true
 turbomcp.workspace = true
-turbomcp-server.workspace = true
-turbomcp-telemetry.workspace = true
+turbomcp-telemetry = { workspace = true, optional = true }
 tokio.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 tracing.workspace = true
@@ -31,20 +29,17 @@ simple_logger.workspace = true
 # OpenTelemetry for metrics
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
-opentelemetry-otlp = { workspace = true, optional = true }
-tracing-opentelemetry.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 
 [[bin]]
 name = "turboedit"
 path = "src/bin/main.rs"
 
 [features]
-default = []
-http = ["turbomcp-server/http"]
-websocket = ["turbomcp-server/websocket"]
-tcp = ["turbomcp-server/tcp"]
-unix = ["turbomcp-server/unix"]
-otlp = ["opentelemetry-otlp"]
-full = ["http", "websocket", "tcp", "unix", "otlp"]
+default = ["http", "websocket"]
+http = ["turbomcp/http"]
+websocket = ["turbomcp/websocket"]
+otlp = ["dep:turbomcp-telemetry", "turbomcp-telemetry/otlp-http"]
+full = ["http", "websocket", "otlp"]

@@ -2,7 +2,7 @@
 
 use tempfile::TempDir;
 use turboedit_core::compute_hash;
-use turboedit_tools::FileTools;
+use turboedit_tools::{FileTools, FindAndReplaceOptions};
 
 /// Helper to create a test directory structure
 async fn setup_test_dir() -> TempDir {
@@ -379,6 +379,20 @@ async fn test_find_in_file_single_match() {
 }
 
 #[tokio::test]
+async fn test_find_in_file_unicode_context() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = FileTools::new(temp_dir.path());
+
+    let content = format!("{}needle{}", "€".repeat(17), "€".repeat(17));
+    tools.write_file("unicode.txt", &content).await.unwrap();
+
+    let matches = tools.find_in_file("unicode.txt", "needle").await.unwrap();
+
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0].context.contains("needle"));
+}
+
+#[tokio::test]
 async fn test_find_in_file_multiple_matches() {
     let temp_dir = TempDir::new().unwrap();
     let tools = FileTools::new(temp_dir.path());
@@ -595,27 +609,37 @@ async fn test_create_and_apply_patch() {
 
     // Create patch
     let patch = tools.create_patch("patch.txt", modified).await.unwrap();
-    assert!(!patch.is_empty());
-    assert!(patch.contains("---") && patch.contains("+++"));
+    assert!(patch.starts_with("--- a/patch.txt\n+++ b/patch.txt\n"));
+    assert!(!patch.contains("--- original"));
 
-    // Apply patch - note: the patch implementation may have limitations
-    // with certain patch formats. Skip the apply test if it fails to parse.
-    match tools.apply_patch("patch.txt", &patch).await {
-        Ok(result) => {
-            assert!(result.success);
-            // Verify result
-            let content = tools.read_file("patch.txt").await.unwrap();
-            // Note: simple patch implementation may not be perfect, just verify it changed
-            assert_ne!(
-                content, original,
-                "Content should have changed after applying patch"
-            );
-        }
-        Err(e) => {
-            // Patch parsing can be fragile, log and continue
-            eprintln!("Patch apply skipped due to: {}", e);
-        }
-    }
+    let result = tools.apply_patch("patch.txt", &patch).await.unwrap();
+    assert!(result.success);
+    assert_eq!(result.lines_added, 1);
+    assert_eq!(result.lines_removed, 1);
+    let content = tools.read_file("patch.txt").await.unwrap();
+    assert_eq!(content, modified);
+}
+
+#[tokio::test]
+async fn test_workspace_snapshot_is_idempotent() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = FileTools::new(temp_dir.path());
+    tools.write_file("a.txt", "a").await.unwrap();
+
+    let first = tools
+        .create_workspace_snapshot("first".into(), None)
+        .await
+        .unwrap();
+    let second = tools
+        .create_workspace_snapshot("second".into(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(first.hash, second.hash);
+    let snapshots = tools.list_workspace_snapshots().await.unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].message, "second");
+    assert_eq!(snapshots[0].file_count, 1);
 }
 
 #[tokio::test]
@@ -713,14 +737,28 @@ async fn test_find_in_files() {
         .await
         .unwrap();
 
-    // Should find files containing "foo"
-    // Note: may be 0 if file discovery has issues, but shouldn't panic
-    if !results.is_empty() {
-        for result in &results {
-            assert!(!result.matches.is_empty());
-        }
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert!(!result.matches.is_empty());
     }
-    // At least verify it doesn't error
+}
+
+#[tokio::test]
+async fn test_find_in_files_respects_directory_and_glob() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = FileTools::new(temp_dir.path());
+
+    tools.write_file("root.txt", "needle").await.unwrap();
+    tools.write_file("subdir/hit.txt", "needle").await.unwrap();
+    tools.write_file("subdir/hit.md", "needle").await.unwrap();
+
+    let results = tools
+        .find_in_files("needle", "subdir", Some("*.txt".to_string()), Some(2))
+        .await
+        .unwrap();
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].path, "subdir/hit.txt");
 }
 
 #[tokio::test]
@@ -746,6 +784,35 @@ async fn test_find_in_files_no_matches() {
         .await
         .unwrap();
     assert_eq!(results.len(), 0);
+}
+
+#[tokio::test]
+async fn test_find_and_replace_whole_word_literal() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = FileTools::new(temp_dir.path());
+
+    tools
+        .write_file("words.txt", "cat scatter cat\nconcatenate cat")
+        .await
+        .unwrap();
+
+    let result = tools
+        .find_and_replace(
+            "cat".to_string(),
+            "$dog".to_string(),
+            Some(FindAndReplaceOptions {
+                paths: vec!["*.txt".to_string()],
+                whole_word: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success);
+    assert_eq!(result.total_replacements, 3);
+    let content = tools.read_file("words.txt").await.unwrap();
+    assert_eq!(content, "$dog scatter $dog\nconcatenate $dog");
 }
 
 // ========== History/Snapshot Tests ==========
@@ -811,4 +878,167 @@ async fn test_clear_history() {
         );
     }
     // Error is also acceptable - no history means error in some implementations
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_symlink_chain_cannot_escape_workspace() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    tokio::fs::write(outside.path().join("secret.txt"), "secret")
+        .await
+        .unwrap();
+
+    symlink(outside.path(), workspace.path().join("second")).unwrap();
+    symlink("second", workspace.path().join("first")).unwrap();
+
+    let tools = FileTools::new(workspace.path());
+    assert!(tools.read_file("first/secret.txt").await.is_err());
+    assert!(tools.write_file("first/new.txt", "nope").await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_broken_symlink_is_rejected_for_writes() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    symlink(
+        outside.path().join("not-created-yet"),
+        workspace.path().join("broken"),
+    )
+    .unwrap();
+
+    let tools = FileTools::new(workspace.path());
+    assert!(tools.write_file("broken", "nope").await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_delete_symlink_removes_link_not_target() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("target.txt"), "target").unwrap();
+    symlink("target.txt", workspace.path().join("link.txt")).unwrap();
+
+    let tools = FileTools::new(workspace.path());
+    let result = tools.delete_file("link.txt").await.unwrap();
+
+    assert!(result.deleted);
+    assert!(std::fs::symlink_metadata(workspace.path().join("link.txt")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("target.txt")).unwrap(),
+        "target"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_broken_symlink_can_be_deleted() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    symlink("missing-target", workspace.path().join("broken")).unwrap();
+
+    let tools = FileTools::new(workspace.path());
+    let result = tools.delete_file("broken").await.unwrap();
+
+    assert!(result.deleted);
+    assert!(std::fs::symlink_metadata(workspace.path().join("broken")).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_move_symlink_moves_link_not_target() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("target.txt"), "target").unwrap();
+    symlink("target.txt", workspace.path().join("link.txt")).unwrap();
+
+    let tools = FileTools::new(workspace.path());
+    tools.move_file("link.txt", "renamed.txt").await.unwrap();
+
+    assert!(std::fs::symlink_metadata(workspace.path().join("link.txt")).is_err());
+    assert!(std::fs::symlink_metadata(workspace.path().join("renamed.txt")).is_ok());
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("target.txt")).unwrap(),
+        "target"
+    );
+}
+
+#[tokio::test]
+async fn test_json_set_supports_array_indices() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = FileTools::new(temp_dir.path());
+    tools
+        .write_file("data.json", r#"{"items":[{}]}"#)
+        .await
+        .unwrap();
+
+    let result = tools
+        .json_set(
+            "data.json".to_string(),
+            "$.items[0].name".to_string(),
+            serde_json::json!("turbo"),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "{result:?}");
+
+    let value: serde_json::Value =
+        serde_json::from_str(&tools.read_file("data.json").await.unwrap()).unwrap();
+    assert_eq!(value, serde_json::json!({"items": [{"name": "turbo"}]}));
+}
+
+#[tokio::test]
+async fn test_json_merge_uses_rfc7396_semantics() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = FileTools::new(temp_dir.path());
+    tools
+        .write_file(
+            "data.json",
+            r#"{"nested":{"keep":1,"change":2},"items":[1,2],"remove":true}"#,
+        )
+        .await
+        .unwrap();
+
+    let result = tools
+        .json_merge(
+            "data.json".to_string(),
+            serde_json::json!({"nested": {"change": 3}, "items": [9], "remove": null}),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "{result:?}");
+
+    let value: serde_json::Value =
+        serde_json::from_str(&tools.read_file("data.json").await.unwrap()).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"nested": {"keep": 1, "change": 3}, "items": [9]})
+    );
+}
+
+#[tokio::test]
+async fn test_json_set_rejects_unclosed_bracket_path() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = FileTools::new(temp_dir.path());
+    tools.write_file("data.json", "{}").await.unwrap();
+
+    let result = tools
+        .json_set(
+            "data.json".to_string(),
+            "$.items[0".to_string(),
+            serde_json::json!("value"),
+        )
+        .await
+        .unwrap();
+
+    assert!(!result.success);
+    assert!(result.error.unwrap().contains("unclosed bracket"));
 }

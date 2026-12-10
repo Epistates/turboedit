@@ -47,6 +47,12 @@ pub enum Error {
     /// Generic error
     #[error("{0}")]
     Other(String),
+
+    /// Opaque error from an outer protocol layer (e.g. an MCP control-flow
+    /// signal). Callers that understand the concrete type can downcast it;
+    /// everyone else sees the display text.
+    #[error("{0}")]
+    External(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl Error {

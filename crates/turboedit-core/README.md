@@ -1,299 +1,204 @@
 # turboedit-core
 
-[![Crates.io](https://img.shields.io/crates/v/turboedit-core)](https://crates.io/crates/turboedit-core)
-[![Docs.rs](https://docs.rs/turboedit-core/badge.svg)](https://docs.rs/turboedit-core)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+**Byte-accurate, ambiguity-aware SEARCH/REPLACE editing for LLM workflows.**
 
-**LLM-optimized SEARCH/REPLACE edit engine with intelligent fuzzy matching and core error handling.**
-
-TurboEdit Core is the foundation of the TurboEdit MCP server, providing a robust file editing system specifically designed for LLM interactions. It reduces hallucinations and improves reliability by using proven patterns from tools like [aider](https://github.com/paul-gauthier/aider).
+TurboEdit Core is the editing engine used by `turboedit-tools` and
+`turboedit-server`. It applies targeted edits instead of rewriting complete
+files and exposes typed results for parsing, matching, hashing, diffs, and
+reconciliation.
 
 ## Features
 
-### 🎯 Core Editing Engine
-- **Git merge conflict syntax** for SEARCH/REPLACE blocks - familiar to LLMs from training data
-- **4-tier fuzzy matching cascade**:
-  1. Exact match (fastest)
-  2. Whitespace-insensitive matching
-  3. Indentation-preserving matching
-  4. Fuzzy Levenshtein distance matching
-- **Hash-based conflict detection** with SHA-256 for safe atomic operations
-- **Dry-run mode** with diff preview before committing changes
-- **Unicode normalization** (NFC) for consistent hashing
-
-### ⚡ Error Handling
-- Comprehensive error types with clear error messages
-- Path traversal protection for security
-- Detailed parse error reporting
-- Hash mismatch detection for conflict prevention
+- Git-merge-style SEARCH/REPLACE blocks.
+- Four matching strategies: exact, indentation-normalized,
+  whitespace-normalized, and fuzzy.
+- Ambiguity errors instead of silently selecting between tied matches.
+- Byte-accurate Unicode and CRLF handling.
+- SHA-256 content hashes over NFC-normalized text.
+- Dry-run unified diff previews through `diffy`.
+- Conflict-free line reconciliation through `reconcile-text`.
+- In-memory snapshot history with `imbl` and `ropey`.
 
 ## Installation
 
-Add to your `Cargo.toml`:
-
 ```toml
 [dependencies]
-turboedit-core = "0.1"
+turboedit-core = "0.4"
 ```
 
-## Quick Start
-
-### Basic Usage
+## Basic Usage
 
 ```rust
-use turboedit_core::{EditEngine, SearchReplaceBlock};
+use turboedit_core::EditEngine;
 
 let engine = EditEngine::new();
 let content = "Hello world";
-
-let edits = r#"<<<<<<< SEARCH
-Hello world
-=======
-Hello universe
->>>>>>> REPLACE"#;
+let edits = concat!(
+    "<<<<<<< SEARCH\n",
+    "Hello world\n",
+    "=======\n",
+    "Hello universe\n",
+    ">>>>>>> REPLACE",
+);
 
 let blocks = engine.parse_blocks(edits)?;
-let (modified_content, warnings) = engine.apply_blocks(content, &blocks)?;
+let (modified_content, warnings, strategies) =
+    engine.apply_blocks(content, &blocks)?;
 
 assert_eq!(modified_content, "Hello universe");
+assert!(warnings.is_empty());
+assert_eq!(strategies.len(), 1);
+# Ok::<(), turboedit_core::Error>(())
 ```
 
-### With Full Metadata
+## Metadata And Persistence
+
+`apply_edits` returns hashes, warnings, strategy information, and an optional
+dry-run diff. Use `apply_edits_with_content` when the caller must persist the
+exact content that was validated.
 
 ```rust
-use turboedit_core::{EditEngine, SearchReplaceBlock};
+use turboedit_core::EditEngine;
 
 let engine = EditEngine::new();
-let content = "Original file content";
+let content = "Original";
+let edits = concat!(
+    "<<<<<<< SEARCH\n",
+    "Original\n",
+    "=======\n",
+    "Updated\n",
+    ">>>>>>> REPLACE",
+);
+let blocks = engine.parse_blocks(edits)?;
+let (result, new_content) =
+    engine.apply_edits_with_content(content, &blocks, false)?;
 
-let blocks = engine.parse_blocks(search_replace_input)?;
-let result = engine.apply_edits(content, &blocks, false)?;
-
-println!("Success: {}", result.success);
-println!("Blocks applied: {}/{}", result.blocks_applied, result.total_blocks);
-println!("Old hash: {}", result.old_hash);
-println!("New hash: {}", result.new_hash);
-println!("Warnings: {:?}", result.warnings);
+assert!(result.success);
+assert_eq!(turboedit_core::compute_hash(&new_content), result.new_hash);
+# Ok::<(), turboedit_core::Error>(())
 ```
 
-### Dry Run with Preview
+A dry run generates a preview without returning new content to persist:
 
 ```rust
-// Dry run without modifying content
+use turboedit_core::EditEngine;
+
+let engine = EditEngine::new();
+let content = "Original";
+let edits = concat!(
+    "<<<<<<< SEARCH\n",
+    "Original\n",
+    "=======\n",
+    "Updated\n",
+    ">>>>>>> REPLACE",
+);
+let blocks = engine.parse_blocks(edits)?;
 let result = engine.apply_edits(content, &blocks, true)?;
-
-if result.success {
-    println!("Preview of changes:\n{}", result.diff_preview.unwrap());
-    // User confirms → apply for real
-    let real_result = engine.apply_edits(content, &blocks, false)?;
+if let Some(diff) = result.diff_preview {
+    println!("{diff}");
 }
+# Ok::<(), turboedit_core::Error>(())
 ```
 
-### Fuzzy Matching in Action
+## Matching Behavior
 
-```rust
-// Content with different indentation
-let content = "  def hello():\n    print('world')";
+The fallback order is:
 
-// Search without indentation - will match with warning
-let blocks = engine.parse_blocks(r#"<<<<<<< SEARCH
-def hello():
-    print('world')
-=======
-def hello():
-    print('universe')
->>>>>>> REPLACE"#)?;
+1. Exact byte match.
+2. Indentation-normalized match.
+3. Whitespace-normalized match.
+4. Fuzzy Levenshtein match above the configured similarity threshold.
 
-let result = engine.apply_edits(content, &blocks, false)?;
-assert!(!result.warnings.is_empty()); // Warns about fuzzy match used
-assert!(result.success); // But still succeeds!
-```
-
-## SEARCH/REPLACE Format
-
-The SEARCH/REPLACE format uses git merge conflict syntax that LLMs understand instinctively:
-
-```text
-<<<<<<< SEARCH
-content to find (preserve indentation and exact text)
-=======
-replacement text (can be different length/structure)
->>>>>>> REPLACE
-```
-
-### Multiple Blocks
-
-Chain multiple edits in a single string:
-
-```text
-<<<<<<< SEARCH
-first pattern
-=======
-first replacement
->>>>>>> REPLACE
-<<<<<<< SEARCH
-second pattern
-=======
-second replacement
->>>>>>> REPLACE
-```
-
-Each block is applied sequentially, so later blocks see the effects of earlier ones.
+Fallback matches record warnings. If more than one location is equally valid,
+the operation returns `Error::AmbiguousMatch` unless `allow_ambiguous` was
+explicitly enabled. Search positions are byte offsets, and the engine checks
+that every match and replacement boundary is valid UTF-8. Exact matching also
+detects overlapping occurrences, while fuzzy matching evaluates every
+same-line-count candidate without a lossy prefix prefilter.
 
 ## Configuration
 
-### Custom Fuzzy Matching Behavior
-
 ```rust
-use turboedit_core::{EditEngine, EditConfig};
+use turboedit_core::{EditConfig, EditEngine};
 
 let config = EditConfig {
-    max_fuzzy_distance: 0.8,        // 80% similarity required
-    allow_whitespace_flex: true,    // Allow flexible whitespace
-    allow_indent_flex: true,        // Allow flexible indentation
-    allow_fuzzy_match: true,        // Allow Levenshtein matching
+    allow_ambiguous: false,
+    enable_fuzzy_matching: true,
+    max_levenshtein_distance: 5,
+    min_similarity_ratio: 0.85,
+    normalize_indentation: true,
+    normalize_whitespace: true,
 };
 
 let engine = EditEngine::with_config(config);
-let result = engine.apply_edits(content, &blocks, false)?;
 ```
 
-### Strict Mode (Exact Match Only)
+For exact-only matching, set `enable_fuzzy_matching`,
+`normalize_indentation`, and `normalize_whitespace` to `false`.
 
-```rust
-let mut config = EditConfig::default();
-config.allow_whitespace_flex = false;
-config.allow_indent_flex = false;
-config.allow_fuzzy_match = false;
+## SEARCH/REPLACE Format
 
-let engine = EditEngine::with_config(config);
-// Now only exact matches will work
+```text
+    <<<<<<< SEARCH
+    text to find
+    =======
+    replacement text
+    >>>>>>> REPLACE
 ```
 
-## Hashing and Conflict Detection
+Multiple blocks are applied sequentially, so later blocks see earlier edits.
+Include enough surrounding context to make each search unique.
 
-TurboEdit uses SHA-256 hashing for safe, atomic operations:
+## Hashing
 
 ```rust
 use turboedit_core::compute_hash;
 
-let content = "Some file content";
-let hash = compute_hash(content);
-
-// Later, verify file hasn't changed before applying edits
-if compute_hash(&current_content) == hash {
-    // Safe to apply - content matches original
-    engine.apply_edits(&current_content, &blocks, false)?;
-} else {
-    // Conflict! File was modified since last hash
-    return Err("File has been modified");
-}
+let original = compute_hash("café");
+let decomposed = compute_hash("cafe\u{0301}");
+assert_eq!(original, decomposed);
 ```
 
-Unicode normalization is applied automatically (NFC), so:
-- `café` (precomposed) and `cafe\u{0301}` (decomposed) produce the same hash
-- Hashing is deterministic and consistent across platforms
+Hashes are SHA-256 digests of NFC-normalized UTF-8. They are suitable for
+optimistic concurrency checks and content addressing, not for authentication
+or password storage.
 
-## Error Types
+## Reconciliation
 
-### Core Error Enum
+`three_way_merge(base, ours, theirs)` uses `reconcile-text` line tokenization
+and preserves both sides' edits without conflict markers. The compatibility
+fields `conflicts` and `conflict_regions` are therefore always zero/empty
+after successful reconciliation. This does not prove semantic compatibility;
+callers should review the merged text and run tests.
 
-```rust
-use turboedit_core::{Error, Result};
+## Errors
 
-pub enum Error {
-    Io(std::io::Error),
-    ParseError { reason: String },
-    PathTraversal(PathBuf),
-    FileNotFound(PathBuf),
-    HashMismatch { expected: String, actual: String },
-    SearchNotFound(String),
-    Other(String),
-}
-```
+The main error type includes:
 
-### Handling Errors
+- `ParseError { reason }`
+- `SearchNotFound(String)`
+- `AmbiguousMatch { count, positions }`
+- `HashMismatch { expected, actual }`
+- `PathTraversal(PathBuf)`
+- `FileNotFound(PathBuf)`
+- `SnapshotNotFound(String)`
+- `InvalidInput { message }`
+- `Io(std::io::Error)`
+- `External(...)` for protocol-layer control flow
 
-```rust
-use turboedit_core::Error;
-
-match engine.apply_blocks(content, &blocks) {
-    Ok((new_content, warnings)) => {
-        if !warnings.is_empty() {
-            eprintln!("Warnings: {:?}", warnings);
-        }
-    }
-    Err(Error::ParseError { reason }) => {
-        eprintln!("Parse failed: {}", reason);
-    }
-    Err(Error::SearchNotFound(pattern)) => {
-        eprintln!("Could not find: {}", pattern);
-    }
-    Err(e) => {
-        eprintln!("Error: {}", e);
-    }
-}
-```
-
-## Performance
-
-Performance characteristics (typical on modern hardware):
-
-- **Exact match**: < 1ms for files up to 1MB
-- **Single fuzzy block**: < 50ms for average files
-- **Multiple blocks**: Linear in number of blocks
-- **Levenshtein matching**: O(n*m) where n=content, m=search length
-
-For best performance:
-1. Use exact matches when possible
-2. Keep search blocks reasonably sized
-3. Avoid very long search strings in fuzzy mode
-4. Consider pre-validating content format
-
-## Integration with TurboEdit Tools
-
-This crate is part of the TurboEdit ecosystem:
-
-- **turboedit-core**: Edit engine + error types (this crate)
-- **turboedit-tools**: File I/O operations + edit integration
-- **turboedit-server**: MCP server for LLM integration
-
-See [turboedit-tools](../turboedit-tools) for complete file operations with built-in edit support.
+Match failures retain their typed variants so MCP and CLI callers can give
+the model actionable correction guidance.
 
 ## Testing
 
-Run the comprehensive test suite:
-
 ```bash
-cargo test --lib
+cargo test -p turboedit-core
 ```
 
-Tests include:
-- Parse block validation
-- All matching strategies
-- Unicode handling
-- Hash consistency
-- Dry-run mode
-- Edge cases (empty content, very long strings, etc.)
-
-## Inspired By
-
-TurboEdit Core is inspired by proven patterns from [aider](https://github.com/paul-gauthier/aider), which demonstrated a **3X reduction in GPT-4 laziness** through strategic use of git merge conflict format for edits.
+The suite covers parsing, exact and fallback matching, ambiguity rejection,
+Unicode boundaries, CRLF offsets, dry-run diffs, snapshots, and
+reconciliation.
 
 ## License
 
 MIT
-
-## Contributing
-
-Contributions welcome! Please ensure:
-- All tests pass
-- New features include test coverage
-- Documentation is updated
-- Code follows Rust conventions
-
-## Related Resources
-
-- [aider on GitHub](https://github.com/paul-gauthier/aider)
-- [TurboMCP](https://github.com/epistates/turbomcp)
-- [TurboEdit Repository](https://github.com/epistates/turboedit)

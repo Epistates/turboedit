@@ -3,10 +3,10 @@
 //! This module provides:
 //! - File operations with SIMD-accelerated search
 //! - Persistent snapshot storage via SQLite with WAL mode
-//! - 3-way merge using reconcile-text
+//! - Conflict-free 3-way text reconciliation using reconcile-text
 //! - Unified diff parsing via diffy
 //! - Git integration via gix
-//! - Rate limiting and idempotency support
+//! - Rate limiting and request IDs
 //! - OpenTelemetry metrics and tracing
 
 pub mod command_tools;
@@ -19,6 +19,10 @@ pub mod response;
 pub mod semantic;
 pub mod snapshot_store;
 
+pub use command_tools::{
+    CommandTools, DEFAULT_EXEC_TIMEOUT_SECS, DEFAULT_OUTPUT_CAP_BYTES, EnvInfo, ExecOptions,
+    ExecResult, MAX_EXEC_TIMEOUT_SECS, MAX_OUTPUT_CAP_BYTES, WhichResult,
+};
 pub use file_tools::{
     // Result types
     ApplyPatchResult,
@@ -60,10 +64,6 @@ pub use file_tools::{
     WorkspaceSnapshot,
     WorkspaceSnapshotMeta,
 };
-pub use command_tools::{
-    CommandTools, EnvInfo, ExecOptions, ExecResult, WhichResult, DEFAULT_EXEC_TIMEOUT_SECS,
-    DEFAULT_OUTPUT_CAP_BYTES, MAX_EXEC_TIMEOUT_SECS,
-};
 pub use git_tools::{
     GitBranchInfo, GitCommitOptions, GitDiffOptions, GitLogEntry, GitOutput, GitResetMode,
     GitResetOptions, GitStashAction, GitStashOptions, GitTools,
@@ -71,7 +71,8 @@ pub use git_tools::{
 pub use mcp_tools::{McpTools, ProtocolResult};
 pub use metrics::{MetricsSummary, OperationGuard, TurboEditMetrics, get_metrics, init_metrics};
 pub use policy::{
-    Action as PolicyAction, DefaultPolicy, PermissionDecision, PolicyConfig, PolicyEngine,
+    Action as PolicyAction, DefaultPolicy, McpProtocolError, PermissionDecision, PolicyConfig,
+    PolicyEngine,
 };
 pub use response::StandardResponse;
 pub use semantic::{Language, SemanticEngine, SemanticItem};

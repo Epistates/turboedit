@@ -54,7 +54,8 @@ pub struct FileToolsConfig {
     pub snapshot_max_per_file: usize,
     /// Snapshot expiration: max total snapshots (default: 10000, 0 = unlimited)
     pub snapshot_max_total: usize,
-    /// Edit operation timeout in milliseconds (default: 30000, protects against DoS via fuzzy matching)
+    /// Edit operation timeout in milliseconds (default: 30000). Bounds the
+    /// caller's wait for CPU-intensive fuzzy matching.
     pub edit_timeout_ms: u64,
 }
 
@@ -81,7 +82,6 @@ impl Default for FileToolsConfig {
 pub use crate::snapshot_store::{
     SnapshotStats, SnapshotStore, SnapshotStoreStatus, WorkspaceSnapshotMeta,
 };
-
 
 /// File operations manager with persistent snapshot storage
 #[derive(Clone)]
@@ -118,6 +118,168 @@ struct CachedRequest {
 /// Default TTL for cached requests (15 minutes)
 const REQUEST_CACHE_TTL_SECS: u64 = 900;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonPathSegment {
+    Key(String),
+    Index(usize),
+}
+
+/// Parse the dot/bracket mutation path used by `json_set`:
+/// `$.a.b`, `a.b`, `$.items[0].name`, `$['key.with.dots']`.
+fn parse_json_path(path: &str) -> std::result::Result<Vec<JsonPathSegment>, String> {
+    let mut chars = path.chars().peekable();
+    if chars.peek() == Some(&'$') {
+        chars.next();
+    }
+
+    let mut segments = Vec::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '.' => {
+                let mut key = String::new();
+                while let Some(next) = chars.peek().copied() {
+                    if next == '.' || next == '[' {
+                        break;
+                    }
+                    key.push(next);
+                    chars.next();
+                }
+                if key.is_empty() {
+                    return Err(format!("empty object key in path `{path}`"));
+                }
+                segments.push(JsonPathSegment::Key(key));
+            }
+            '[' => {
+                while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+                    chars.next();
+                }
+                match chars.peek().copied() {
+                    Some(quote @ ('\'' | '"')) => {
+                        chars.next();
+                        let mut key = String::new();
+                        let mut escaped = false;
+                        let mut closed = false;
+                        for next in chars.by_ref() {
+                            if escaped {
+                                key.push(next);
+                                escaped = false;
+                            } else if next == '\\' {
+                                escaped = true;
+                            } else if next == quote {
+                                closed = true;
+                                break;
+                            } else {
+                                key.push(next);
+                            }
+                        }
+                        if !closed || chars.next() != Some(']') {
+                            return Err(format!("unterminated quoted key in path `{path}`"));
+                        }
+                        segments.push(JsonPathSegment::Key(key));
+                    }
+                    Some(_) => {
+                        let mut index = String::new();
+                        let mut closed = false;
+                        for next in chars.by_ref() {
+                            if next == ']' {
+                                closed = true;
+                                break;
+                            }
+                            index.push(next);
+                        }
+                        if !closed {
+                            return Err(format!("unclosed bracket in path `{path}`"));
+                        }
+                        let index = index.trim().parse::<usize>().map_err(|_| {
+                            format!("array index must be a non-negative integer in `{path}`")
+                        })?;
+                        segments.push(JsonPathSegment::Index(index));
+                    }
+                    None => return Err(format!("unclosed bracket in path `{path}`")),
+                }
+            }
+            other if segments.is_empty() => {
+                let mut key = String::from(other);
+                while let Some(next) = chars.peek().copied() {
+                    if next == '.' || next == '[' {
+                        break;
+                    }
+                    key.push(next);
+                    chars.next();
+                }
+                segments.push(JsonPathSegment::Key(key));
+            }
+            _ => return Err(format!("unexpected character in path `{path}`")),
+        }
+    }
+
+    Ok(segments)
+}
+
+fn set_json_path(
+    root: &mut serde_json::Value,
+    segments: &[JsonPathSegment],
+    value: serde_json::Value,
+) -> std::result::Result<(), String> {
+    if segments.is_empty() {
+        *root = value;
+        return Ok(());
+    }
+
+    let mut current = root;
+    for (position, segment) in segments.iter().enumerate() {
+        let last = position + 1 == segments.len();
+        let next_is_index = matches!(segments.get(position + 1), Some(JsonPathSegment::Index(_)));
+
+        match segment {
+            JsonPathSegment::Key(key) => {
+                if current.is_null() {
+                    *current = serde_json::json!({});
+                }
+                let object = current
+                    .as_object_mut()
+                    .ok_or_else(|| format!("path parent `{key}` is not an object"))?;
+                if last {
+                    object.insert(key.clone(), value);
+                    return Ok(());
+                }
+                current = object.entry(key.clone()).or_insert_with(|| {
+                    if next_is_index {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::json!({})
+                    }
+                });
+            }
+            JsonPathSegment::Index(index) => {
+                if current.is_null() {
+                    *current = serde_json::json!([]);
+                }
+                let array = current
+                    .as_array_mut()
+                    .ok_or_else(|| format!("path parent at index {index} is not an array"))?;
+                if array.len() <= *index {
+                    array.resize(index + 1, serde_json::Value::Null);
+                }
+                if last {
+                    array[*index] = value;
+                    return Ok(());
+                }
+                if array[*index].is_null() {
+                    array[*index] = if next_is_index {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::json!({})
+                    };
+                }
+                current = &mut array[*index];
+            }
+        }
+    }
+
+    Ok(())
+}
+
 impl FileTools {
     /// Create new file tools with a working directory and default config
     pub fn new(working_dir: impl AsRef<Path>) -> Self {
@@ -131,17 +293,13 @@ impl FileTools {
             .canonicalize()
             .unwrap_or_else(|_| working_dir.as_ref().to_path_buf());
 
-        // Try to create persistent snapshot store
-        let db_path = canonical_working_dir
-            .join(".turboedit")
-            .join("snapshots.db");
         let (snapshot_store, status) = match Self::init_snapshot_store(
-            &db_path,
+            &canonical_working_dir,
             config.sqlite_wal_mode,
         ) {
-            Ok(store) => {
-                info!("Initialized persistent snapshot store at {:?}", db_path);
-                (Some(store), SnapshotStoreStatus::Persistent(db_path))
+            Ok((store, path)) => {
+                info!(path = %path.display(), "Initialized persistent snapshot store");
+                (Some(store), SnapshotStoreStatus::Persistent(path))
             }
             Err(e) => {
                 warn!(
@@ -152,6 +310,31 @@ impl FileTools {
             }
         };
 
+        Self::from_parts(canonical_working_dir, config, snapshot_store, status)
+    }
+
+    /// Create an in-memory tool set that never creates `.turboedit` or opens a
+    /// database. Useful for schema introspection and embedders that only need
+    /// the registered tool catalog.
+    pub fn ephemeral(working_dir: impl AsRef<Path>) -> Self {
+        let canonical_working_dir = working_dir
+            .as_ref()
+            .canonicalize()
+            .unwrap_or_else(|_| working_dir.as_ref().to_path_buf());
+        Self::from_parts(
+            canonical_working_dir,
+            FileToolsConfig::default(),
+            None,
+            SnapshotStoreStatus::InMemory("ephemeral tool instance".into()),
+        )
+    }
+
+    fn from_parts(
+        working_dir: PathBuf,
+        config: FileToolsConfig,
+        snapshot_store: Option<SnapshotStore>,
+        status: SnapshotStoreStatus,
+    ) -> Self {
         // Create rate limiter
         let quota = Quota::per_second(
             NonZeroU32::new(config.rate_limit_per_second).unwrap_or(NonZeroU32::new(100).unwrap()),
@@ -159,7 +342,7 @@ impl FileTools {
         let rate_limiter = Arc::new(RateLimiter::direct(quota));
 
         Self {
-            working_dir: canonical_working_dir,
+            working_dir,
             config,
             histories: Arc::new(RwLock::new(HashMap::new())),
             snapshot_store: Arc::new(RwLock::new(snapshot_store)),
@@ -172,17 +355,37 @@ impl FileTools {
         }
     }
 
-    /// Initialize snapshot store with proper error handling
-    fn init_snapshot_store(db_path: &Path, wal_mode: bool) -> Result<SnapshotStore> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                Error::Other(format!(
-                    "Failed to create snapshot directory {:?}: {}",
-                    parent, e
-                ))
-            })?;
+    /// Initialize snapshot storage without following a `.turboedit` symlink
+    /// outside the workspace.
+    fn init_snapshot_store(working_dir: &Path, wal_mode: bool) -> Result<(SnapshotStore, PathBuf)> {
+        let snapshot_dir = working_dir.join(".turboedit");
+        std::fs::create_dir_all(&snapshot_dir).map_err(|e| {
+            Error::Other(format!(
+                "Failed to create snapshot directory {:?}: {}",
+                snapshot_dir, e
+            ))
+        })?;
+        let snapshot_dir = snapshot_dir.canonicalize().map_err(Error::io)?;
+        if !snapshot_dir.starts_with(working_dir) {
+            return Err(Error::path_traversal(snapshot_dir));
         }
-        SnapshotStore::new(db_path, wal_mode)
+
+        let db_path = snapshot_dir.join("snapshots.db");
+        if db_path.exists() {
+            let canonical_db = db_path.canonicalize().map_err(Error::io)?;
+            if !canonical_db.starts_with(working_dir) {
+                return Err(Error::path_traversal(canonical_db));
+            }
+        } else if db_path
+            .symlink_metadata()
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(Error::path_traversal(db_path));
+        }
+
+        let store = SnapshotStore::new(&db_path, wal_mode)?;
+        Ok((store, db_path))
     }
 
     /// Create file tools with current directory as working dir
@@ -216,7 +419,7 @@ impl FileTools {
 
     /// Generate a new request ID
     pub fn generate_request_id() -> String {
-        Ulid::new().to_string()
+        Ulid::generate().to_string()
     }
 
     /// Check rate limit - returns error if rate exceeded
@@ -313,13 +516,28 @@ impl FileTools {
         let can_read = std::fs::read_dir(resolved).is_ok();
 
         let can_write = {
-            let temp_file = resolved.join(".turboedit_write_test");
-            let write_result = std::fs::write(&temp_file, "test");
-            if write_result.is_ok() {
-                let _ = std::fs::remove_file(&temp_file);
-                true
-            } else {
-                false
+            use std::io::Write;
+
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            let temp_file = resolved.join(format!(
+                ".turboedit_write_test-{}-{nonce}",
+                std::process::id()
+            ));
+            let open_result = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_file);
+            match open_result {
+                Ok(mut file) => {
+                    let result = file.write_all(b"test");
+                    drop(file);
+                    let _ = std::fs::remove_file(&temp_file);
+                    result.is_ok()
+                }
+                Err(_) => false,
             }
         };
 
@@ -348,116 +566,60 @@ impl FileTools {
         })
     }
 
-    /// Resolve a path safely without following symlinks.
+    /// Resolve a path inside the working directory.
     ///
     /// Security considerations:
-    /// - Never follows symlinks (prevents symlink attacks)
-    /// - Validates that final path is within working_dir
-    /// - Uses component-by-component resolution to prevent TOCTOU races
-    /// - Handles both absolute and relative paths securely
-    /// - Fully normalizes symlink targets to catch traversal via relative symlinks
+    /// - Lexically normalizes `..` before checking containment.
+    /// - Canonicalizes the existing path or nearest existing ancestor, so
+    ///   symlink chains cannot escape the workspace.
+    /// - Rejects broken symlinks instead of letting a later write follow them.
+    /// - Returns the canonical target for existing paths; for new paths, it
+    ///   appends the missing suffix to the canonical parent.
     fn resolve_path(&self, path: &str) -> Result<PathBuf> {
-        use std::path::Component;
-
+        let working_dir = &self.working_dir;
         let path_buf = PathBuf::from(path);
-        let canonical_working_dir = &self.working_dir;
-
-        // Helper: normalize a path component-by-component, resolving .. without following symlinks
-        fn normalize_path(path: &Path) -> PathBuf {
-            let mut normalized = PathBuf::new();
-            for component in path.components() {
-                match component {
-                    Component::Prefix(p) => normalized.push(p.as_os_str()),
-                    Component::RootDir => normalized.push(Component::RootDir),
-                    Component::ParentDir => {
-                        normalized.pop();
-                    }
-                    Component::CurDir => {}
-                    Component::Normal(name) => normalized.push(name),
-                }
-            }
-            normalized
-        }
-
-        // Helper: check if a path component is a symlink and validate its target
-        // Uses read_link() directly to avoid TOCTOU race (no separate is_symlink check)
-        fn check_symlink_bounds(path: &Path, working_dir: &Path) -> Result<()> {
-            match std::fs::read_link(path) {
-                Ok(target) => {
-                    // Symlink exists - resolve and validate its target
-                    let resolved_target = if target.is_absolute() {
-                        normalize_path(&target)
-                    } else {
-                        // Relative symlink: resolve against parent directory
-                        let parent = path.parent().unwrap_or(Path::new("."));
-                        normalize_path(&parent.join(&target))
-                    };
-
-                    // Check if resolved target escapes working_dir
-                    if !resolved_target.starts_with(working_dir) {
-                        return Err(Error::path_traversal(path.to_path_buf()));
-                    }
-                    Ok(())
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                    // Not a symlink - this is fine
-                    Ok(())
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Path doesn't exist yet - this is fine (for write operations)
-                    Ok(())
-                }
-                Err(_) => {
-                    // Other errors (permission denied, etc.) - path doesn't exist or can't be read
-                    // This is okay for new files, we'll catch actual errors during file operations
-                    Ok(())
-                }
-            }
-        }
-
-        // Start with the base path
         let base_path = if path_buf.is_absolute() {
-            path_buf.clone()
+            path_buf
         } else {
-            canonical_working_dir.join(&path_buf)
+            working_dir.join(path_buf)
         };
+        let normalized = normalize_path(&base_path);
 
-        // Build normalized path component-by-component
-        let mut normalized = PathBuf::new();
-        for component in base_path.components() {
-            match component {
-                Component::Prefix(p) => normalized.push(p.as_os_str()),
-                Component::RootDir => normalized.push(Component::RootDir),
-                Component::ParentDir => {
-                    // Check if popping would escape working_dir bounds
-                    if normalized.starts_with(canonical_working_dir) {
-                        // We're within working_dir - only pop if we're deeper than working_dir
-                        if normalized != *canonical_working_dir {
-                            normalized.pop();
-                        } else {
-                            // Attempting to escape working_dir - reject immediately
-                            return Err(Error::path_traversal(base_path.clone()));
-                        }
-                    } else {
-                        // Not yet at working_dir - continue building path normally
-                        normalized.pop();
-                    }
-                }
-                Component::CurDir => {}
-                Component::Normal(name) => {
-                    normalized.push(name);
-                    // Check for symlinks at each step (atomic: read_link handles race)
-                    check_symlink_bounds(&normalized, canonical_working_dir)?;
-                }
-            }
-        }
-
-        // Final bounds check on normalized path
-        if !normalized.starts_with(canonical_working_dir) {
+        if !normalized.starts_with(working_dir) {
             return Err(Error::path_traversal(normalized));
         }
 
-        Ok(normalized)
+        canonicalize_with_missing(&normalized, working_dir)
+    }
+
+    /// Resolve a directory entry without following the final component.
+    ///
+    /// This is required for operations such as delete and rename: unlinking or
+    /// renaming a symlink must affect the link itself, not its target. Parent
+    /// directories are still canonicalized and confined to the workspace.
+    fn resolve_entry_path(&self, path: &str) -> Result<PathBuf> {
+        let path_buf = PathBuf::from(path);
+        let base_path = if path_buf.is_absolute() {
+            path_buf
+        } else {
+            self.working_dir.join(path_buf)
+        };
+        let normalized = normalize_path(&base_path);
+        if !normalized.starts_with(&self.working_dir) {
+            return Err(Error::path_traversal(normalized));
+        }
+
+        let file_name = normalized
+            .file_name()
+            .ok_or_else(|| Error::InvalidInput {
+                message: format!("Path does not name a directory entry: {path}"),
+            })?
+            .to_os_string();
+        let parent = normalized.parent().ok_or_else(|| Error::InvalidInput {
+            message: format!("Path has no parent directory: {path}"),
+        })?;
+        let resolved_parent = canonicalize_with_missing(parent, &self.working_dir)?;
+        Ok(resolved_parent.join(file_name))
     }
 
     /// Check file size against limit
@@ -574,6 +736,7 @@ impl FileTools {
 
         self.check_rate_limit().await?;
         let resolved = self.resolve_path(path)?;
+        self.check_file_size(&resolved).await?;
         let current_content = match tokio::fs::read_to_string(&resolved).await {
             Ok(c) => c,
             Err(e) => {
@@ -613,13 +776,13 @@ impl FileTools {
         let edit_result = tokio::time::timeout(
             edit_timeout,
             tokio::task::spawn_blocking(move || {
-                edit_engine.apply_edits(&content_clone, &blocks_clone, dry_run)
+                edit_engine.apply_edits_with_content(&content_clone, &blocks_clone, dry_run)
             }),
         )
         .await;
 
-        let result = match edit_result {
-            Ok(Ok(Ok(r))) => r,
+        let (result, new_content) = match edit_result {
+            Ok(Ok(Ok(result))) => result,
             Ok(Ok(Err(e))) => {
                 if let Some(g) = guard {
                     g.failure("apply_error");
@@ -637,7 +800,7 @@ impl FileTools {
                     g.failure("timeout");
                 }
                 return Err(Error::Other(format!(
-                    "Edit operation timed out after {}ms (possible DoS attempt via fuzzy matching)",
+                    "Edit operation exceeded the {}ms caller timeout",
                     self.config.edit_timeout_ms
                 )));
             }
@@ -652,44 +815,6 @@ impl FileTools {
         }
 
         if !dry_run && result.success {
-            // Apply blocks again with timeout (already validated, should be fast)
-            let edit_engine = self.edit_engine.clone();
-            let content_clone = current_content.clone();
-            let blocks_clone = blocks.clone();
-
-            let apply_result = tokio::time::timeout(
-                edit_timeout,
-                tokio::task::spawn_blocking(move || {
-                    edit_engine.apply_blocks(&content_clone, &blocks_clone)
-                }),
-            )
-            .await;
-
-            let new_content = match apply_result {
-                Ok(Ok(Ok((content, _, _)))) => content,
-                Ok(Ok(Err(e))) => {
-                    if let Some(g) = guard {
-                        g.failure("apply_error");
-                    }
-                    return Err(e);
-                }
-                Ok(Err(e)) => {
-                    if let Some(g) = guard {
-                        g.failure("spawn_error");
-                    }
-                    return Err(Error::Other(format!("Apply task panicked: {}", e)));
-                }
-                Err(_) => {
-                    if let Some(g) = guard {
-                        g.failure("timeout");
-                    }
-                    return Err(Error::Other(format!(
-                        "Apply operation timed out after {}ms",
-                        self.config.edit_timeout_ms
-                    )));
-                }
-            };
-
             // Use proper async file writing with explicit flush
             let write_result = async {
                 let mut file = tokio::fs::File::create(&resolved)
@@ -726,15 +851,19 @@ impl FileTools {
     #[instrument(skip(self), fields(path = %path))]
     pub async fn delete_file(&self, path: &str) -> Result<DeleteResult> {
         self.check_rate_limit().await?;
-        let resolved = self.resolve_path(path)?;
+        let resolved = self.resolve_entry_path(path)?;
 
-        if !resolved.exists() {
-            // Idempotent: return success with already_deleted flag
-            return Ok(DeleteResult {
-                path: path.to_string(),
-                deleted: false,
-                already_deleted: true,
-            });
+        match tokio::fs::symlink_metadata(&resolved).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Idempotent: return success with already_deleted flag.
+                return Ok(DeleteResult {
+                    path: path.to_string(),
+                    deleted: false,
+                    already_deleted: true,
+                });
+            }
+            Err(error) => return Err(Error::io(error)),
         }
 
         tokio::fs::remove_file(&resolved).await.map_err(Error::io)?;
@@ -750,10 +879,10 @@ impl FileTools {
     #[instrument(skip(self), fields(from = %from, to = %to))]
     pub async fn move_file(&self, from: &str, to: &str) -> Result<()> {
         self.check_rate_limit().await?;
-        let from_path = self.resolve_path(from)?;
-        let to_path = self.resolve_path(to)?;
+        let from_path = self.resolve_entry_path(from)?;
+        let to_path = self.resolve_entry_path(to)?;
 
-        if !from_path.exists() {
+        if tokio::fs::symlink_metadata(&from_path).await.is_err() {
             return Err(Error::file_not_found(from_path));
         }
 
@@ -1368,11 +1497,11 @@ impl FileTools {
                     .rfind('\n')
                     .map(|p| p + 1)
                     .unwrap_or(0);
-                let column = absolute_pos - line_start + 1;
+                let column = content[line_start..absolute_pos].chars().count() + 1;
 
                 let context_start = absolute_pos.saturating_sub(50);
                 let context_end = (absolute_pos + pattern.len() + 50).min(content.len());
-                let context = content[context_start..context_end].to_string();
+                let context = utf8_snippet(&content, context_start, context_end);
 
                 matches.push(SearchMatch {
                     line,
@@ -1407,26 +1536,58 @@ impl FileTools {
         let max_depth = max_depth.unwrap_or(5).min(self.config.max_depth);
         let mut results = Vec::new();
 
-        let files = self
-            .list_files_recursive(
-                glob_pattern,
-                Some(ListFilesOptions {
-                    max_depth: Some(max_depth),
-                    ..Default::default()
-                }),
-            )
-            .await?;
-
         let resolved_dir = self.resolve_path(directory)?;
+        if !resolved_dir.is_dir() {
+            return Err(Error::Other(format!(
+                "{:?} is not a directory",
+                resolved_dir
+            )));
+        }
 
-        for file_path in files {
-            let full_path = resolved_dir.join(&file_path);
-            let relative_path = full_path
-                .strip_prefix(&self.working_dir)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| file_path.clone());
+        let matcher = if let Some(ref pat) = glob_pattern {
+            Some(
+                Glob::new(pat)
+                    .map_err(|e| Error::Other(format!("Invalid glob pattern: {}", e)))?
+                    .compile_matcher(),
+            )
+        } else {
+            None
+        };
 
-            match tokio::fs::read_to_string(&full_path).await {
+        let mut builder = WalkBuilder::new(&resolved_dir);
+        builder
+            .hidden(true)
+            .git_ignore(true)
+            .git_exclude(true)
+            .max_depth(Some(max_depth));
+
+        for entry in builder.build() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+
+            let full_path = entry.path();
+            let relative_to_search_root =
+                full_path.strip_prefix(&resolved_dir).unwrap_or(full_path);
+            if let Some(ref matcher) = matcher
+                && !matcher.is_match(relative_to_search_root)
+            {
+                continue;
+            }
+
+            let relative_path = match full_path.strip_prefix(&self.working_dir) {
+                Ok(path) => path.display().to_string(),
+                Err(_) => continue,
+            };
+
+            if self.check_file_size(full_path).await.is_err() {
+                continue;
+            }
+
+            match tokio::fs::read_to_string(full_path).await {
                 Ok(content) => {
                     let mut matches = Vec::new();
                     let mut offset = 0;
@@ -1440,12 +1601,12 @@ impl FileTools {
                                 .rfind('\n')
                                 .map(|p| p + 1)
                                 .unwrap_or(0);
-                            let column = absolute_pos - line_start + 1;
+                            let column = content[line_start..absolute_pos].chars().count() + 1;
 
                             let context_start = absolute_pos.saturating_sub(50);
                             let context_end =
                                 (absolute_pos + pattern.len() + 50).min(content.len());
-                            let context = content[context_start..context_end].to_string();
+                            let context = utf8_snippet(&content, context_start, context_end);
 
                             matches.push(SearchMatch {
                                 line,
@@ -1494,18 +1655,25 @@ impl FileTools {
 
         self.write_file(path, &new_content).await?;
 
+        let rendered = diffy::create_patch(&old_content, &new_content);
+        let mut lines_added = 0;
+        let mut lines_removed = 0;
+        for hunk in rendered.hunks() {
+            for line in hunk.lines() {
+                match line {
+                    diffy::Line::Insert(_) => lines_added += 1,
+                    diffy::Line::Delete(_) => lines_removed += 1,
+                    diffy::Line::Context(_) => {}
+                }
+            }
+        }
+
         Ok(ApplyPatchResult {
             success: true,
             old_hash,
             new_hash,
-            lines_added: new_content
-                .lines()
-                .count()
-                .saturating_sub(old_content.lines().count()),
-            lines_removed: old_content
-                .lines()
-                .count()
-                .saturating_sub(new_content.lines().count()),
+            lines_added,
+            lines_removed,
         })
     }
 
@@ -1756,12 +1924,17 @@ impl FileTools {
         message: String,
         filters: Option<Vec<String>>,
     ) -> Result<WorkspaceSnapshot> {
+        let store = self
+            .snapshot_store
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| Error::Other("Persistent snapshot storage not available".to_string()))?;
+
         let files = if let Some(patterns) = filters {
             let mut all_files = Vec::new();
             for pattern in patterns {
-                if let Ok(files) = self.list_files_recursive(Some(pattern), None).await {
-                    all_files.extend(files);
-                }
+                all_files.extend(self.list_files_recursive(Some(pattern), None).await?);
             }
             all_files.sort();
             all_files.dedup();
@@ -1780,11 +1953,9 @@ impl FileTools {
 
         let mut file_hashes = Vec::new();
 
-        // Snapshot each file
         for file_path in &files {
-            if let Ok(hash) = self.snapshot(file_path, Some(message.clone())).await {
-                file_hashes.push((file_path.clone(), hash));
-            }
+            let hash = self.snapshot(file_path, Some(message.clone())).await?;
+            file_hashes.push((file_path.clone(), hash));
         }
 
         // Create composite hash
@@ -1795,27 +1966,26 @@ impl FileTools {
             .join(",");
         let workspace_hash = compute_hash(&composite_data);
 
-        // Save to persistent storage (async to avoid blocking)
-        let store_opt = self
-            .snapshot_store
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone());
+        store
+            .save_workspace_snapshot_async(
+                workspace_hash.clone(),
+                message.clone(),
+                file_hashes.clone(),
+            )
+            .await?;
 
-        if let Some(store) = store_opt {
-            store
-                .save_workspace_snapshot_async(workspace_hash.clone(), message.clone(), file_hashes)
-                .await?;
-        }
-
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = jiff::Timestamp::now().to_string();
+        let snapshot_files: Vec<String> = file_hashes
+            .into_iter()
+            .map(|(file_path, _)| file_path)
+            .collect();
 
         Ok(WorkspaceSnapshot {
             hash: workspace_hash,
             timestamp,
             message,
-            file_count: files.len(),
-            files,
+            file_count: snapshot_files.len(),
+            files: snapshot_files,
         })
     }
 
@@ -1868,23 +2038,21 @@ impl FileTools {
             .ok()
             .and_then(|guard| guard.clone());
 
-        if let Some(store) = store_opt {
-            let metas = store.list_workspace_snapshots_async().await?;
-            return Ok(metas
-                .into_iter()
-                .map(|m| WorkspaceSnapshot {
-                    hash: m.hash,
-                    timestamp: chrono::DateTime::from_timestamp(m.timestamp, 0)
-                        .map(|dt| dt.to_rfc3339())
-                        .unwrap_or_default(),
-                    message: m.message,
-                    file_count: m.file_count as usize,
-                    files: Vec::new(), // Not loading full file list for performance
-                })
-                .collect());
-        }
-
-        Ok(Vec::new())
+        let store = store_opt
+            .ok_or_else(|| Error::Other("Persistent snapshot storage not available".to_string()))?;
+        let metas = store.list_workspace_snapshots_async().await?;
+        Ok(metas
+            .into_iter()
+            .map(|m| WorkspaceSnapshot {
+                hash: m.hash,
+                timestamp: jiff::Timestamp::from_second(m.timestamp)
+                    .map(|timestamp| timestamp.to_string())
+                    .unwrap_or_default(),
+                message: m.message,
+                file_count: m.file_count as usize,
+                files: Vec::new(), // Not loading full file list for performance
+            })
+            .collect())
     }
 
     // ==================== UX Tools ====================
@@ -1903,6 +2071,14 @@ impl FileTools {
         let opts = options.unwrap_or_default();
         let max_depth = opts.max_depth.unwrap_or(10).min(self.config.max_depth);
         let base_path = &self.working_dir;
+        let matcher = pattern
+            .as_deref()
+            .map(|pattern| {
+                Glob::new(pattern)
+                    .map(|glob| glob.compile_matcher())
+                    .map_err(|e| Error::Other(format!("Invalid glob pattern: {e}")))
+            })
+            .transpose()?;
 
         if opts.respect_gitignore {
             let mut builder = WalkBuilder::new(base_path);
@@ -1932,11 +2108,7 @@ impl FileTools {
                                 }
                             }
 
-                            if let Some(ref pat) = pattern {
-                                let glob = Glob::new(pat).map_err(|e| {
-                                    Error::Other(format!("Invalid glob pattern: {}", e))
-                                })?;
-                                let matcher = glob.compile_matcher();
+                            if let Some(ref matcher) = matcher {
                                 let rel_path = path.strip_prefix(base_path).unwrap_or(path);
                                 if !matcher.is_match(rel_path) {
                                     continue;
@@ -1982,10 +2154,7 @@ impl FileTools {
                         }
                     }
 
-                    if let Some(ref pat) = pattern {
-                        let glob = Glob::new(pat)
-                            .map_err(|e| Error::Other(format!("Invalid glob pattern: {}", e)))?;
-                        let matcher = glob.compile_matcher();
+                    if let Some(ref matcher) = matcher {
                         let rel_path = path.strip_prefix(base_path).unwrap_or(path);
                         if !matcher.is_match(rel_path) {
                             continue;
@@ -2043,7 +2212,7 @@ impl FileTools {
         for file_path in all_files {
             files_scanned += 1;
 
-            let content = match tokio::fs::read_to_string(self.resolve_path(&file_path)?).await {
+            let content = match self.read_file(&file_path).await {
                 Ok(c) => c,
                 Err(e) => {
                     errors.push(format!("{}: Failed to read - {}", file_path, e));
@@ -2054,7 +2223,12 @@ impl FileTools {
             let old_hash = compute_hash(&content);
 
             let (new_content, replacements) = if opts.regex {
-                match regex::Regex::new(&pattern) {
+                let regex_pattern = if opts.whole_word {
+                    format!(r"\b(?:{})\b", pattern)
+                } else {
+                    pattern.clone()
+                };
+                match regex::Regex::new(&regex_pattern) {
                     Ok(re) => {
                         let replaced = re.replace_all(&content, replacement.as_str());
                         let count = if replaced != content {
@@ -2066,6 +2240,28 @@ impl FileTools {
                     }
                     Err(e) => {
                         errors.push(format!("Invalid regex: {}", e));
+                        break;
+                    }
+                }
+            } else if opts.whole_word {
+                let regex_pattern = format!(r"\b{}\b", regex::escape(&pattern));
+                match regex::RegexBuilder::new(&regex_pattern)
+                    .case_insensitive(!opts.case_sensitive)
+                    .build()
+                {
+                    Ok(re) => {
+                        let count = re.find_iter(&content).count();
+                        if count > 0 {
+                            let replaced = re
+                                .replace_all(&content, regex::NoExpand(&replacement))
+                                .into_owned();
+                            (replaced, count)
+                        } else {
+                            (content, 0)
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("Invalid whole-word pattern: {}", e));
                         break;
                     }
                 }
@@ -2340,6 +2536,13 @@ impl FileTools {
         for file_path in all_files {
             let resolved = self.resolve_path(&file_path)?;
 
+            let Ok(metadata) = tokio::fs::metadata(&resolved).await else {
+                continue;
+            };
+            if !metadata.is_file() || metadata.len() > self.config.max_file_size {
+                continue;
+            }
+
             if let Ok(content) = tokio::fs::read(&resolved).await {
                 let hash = blake3::hash(&content);
                 let hash_str = hash.to_hex().to_string();
@@ -2359,7 +2562,8 @@ impl FileTools {
         for (hash, files_with_size) in hash_map {
             if files_with_size.len() > 1 {
                 let size = files_with_size[0].1;
-                let files: Vec<String> = files_with_size.into_iter().map(|(f, _)| f).collect();
+                let mut files: Vec<String> = files_with_size.into_iter().map(|(f, _)| f).collect();
+                files.sort();
                 let duplicates_count = files.len() - 1;
 
                 total_duplicates += duplicates_count;
@@ -2442,7 +2646,7 @@ impl FileTools {
         }
     }
 
-    /// Set a value in a JSON file using JSONPath
+    /// Set a value in a JSON file using a dot/bracket mutation path.
     pub async fn json_set(
         &self,
         path: String,
@@ -2464,35 +2668,25 @@ impl FileTools {
             }
         };
 
-        let path_parts: Vec<&str> = json_path
-            .trim_start_matches('$')
-            .trim_start_matches('.')
-            .split('.')
-            .collect();
-
-        let mut current = &mut json;
-        for (i, part) in path_parts.iter().enumerate() {
-            if i == path_parts.len() - 1 {
-                if let Some(obj) = current.as_object_mut() {
-                    obj.insert(part.to_string(), value.clone());
-                } else {
-                    return Ok(JsonSetResult {
-                        success: false,
-                        old_hash: old_hash.clone(),
-                        new_hash: old_hash,
-                        error: Some(format!("Path parent is not an object: {}", json_path)),
-                    });
-                }
-            } else if let Some(obj) = current.as_object_mut() {
-                current = obj.entry(part.to_string()).or_insert(serde_json::json!({}));
-            } else {
+        let segments = match parse_json_path(&json_path) {
+            Ok(segments) => segments,
+            Err(error) => {
                 return Ok(JsonSetResult {
                     success: false,
                     old_hash: old_hash.clone(),
                     new_hash: old_hash,
-                    error: Some(format!("Path is not an object: {}", json_path)),
+                    error: Some(format!("Invalid JSON path: {error}")),
                 });
             }
+        };
+
+        if let Err(error) = set_json_path(&mut json, &segments, value) {
+            return Ok(JsonSetResult {
+                success: false,
+                old_hash: old_hash.clone(),
+                new_hash: old_hash,
+                error: Some(format!("Failed to set `{json_path}`: {error}")),
+            });
         }
 
         let new_content = match serde_json::to_string_pretty(&json) {
@@ -2547,27 +2741,9 @@ impl FileTools {
             }
         };
 
-        match (&mut json, updates) {
-            (serde_json::Value::Object(target), serde_json::Value::Object(source)) => {
-                for (key, value) in source {
-                    target.insert(key, value);
-                }
-            }
-            (serde_json::Value::Array(target), serde_json::Value::Array(mut source)) => {
-                target.append(&mut source);
-            }
-            _ => {
-                return Ok(JsonSetResult {
-                    success: false,
-                    old_hash: old_hash.clone(),
-                    new_hash: old_hash,
-                    error: Some(
-                        "Type mismatch: can only merge object with object or array with array"
-                            .to_string(),
-                    ),
-                });
-            }
-        }
+        // RFC 7396 JSON Merge Patch: nested objects merge recursively,
+        // arrays replace wholesale, and null removes an object member.
+        json_patch::merge(&mut json, &updates);
 
         let new_content = match serde_json::to_string_pretty(&json) {
             Ok(c) => c,
@@ -2637,13 +2813,18 @@ impl FileTools {
         }
 
         // Safely convert to usize with overflow check
-        let read_len =
-            usize::try_from(actual_end - actual_start).map_err(|_| Error::InvalidInput {
+        let requested_len = actual_end - actual_start;
+        if requested_len > self.config.max_file_size {
+            return Err(Error::InvalidInput {
                 message: format!(
-                    "Read range {} bytes exceeds maximum addressable size",
-                    actual_end - actual_start
+                    "Read range of {requested_len} bytes exceeds maximum allowed {} bytes",
+                    self.config.max_file_size
                 ),
-            })?;
+            });
+        }
+        let read_len = usize::try_from(requested_len).map_err(|_| Error::InvalidInput {
+            message: format!("Read range {requested_len} bytes exceeds addressable size"),
+        })?;
 
         let mut file = tokio::fs::File::open(&resolved).await.map_err(Error::io)?;
         file.seek(std::io::SeekFrom::Start(actual_start))
@@ -2715,6 +2896,8 @@ impl FileTools {
         let mut found_start = false;
 
         let target_end = end_line.unwrap_or(usize::MAX);
+        let max_result_bytes = self.config.max_file_size;
+        let mut result_bytes = 0u64;
 
         // Track byte position manually to avoid stream_position() calls and potential errors
         let mut byte_pos = 0u64;
@@ -2728,6 +2911,15 @@ impl FileTools {
                         if !found_start {
                             found_start = true;
                             start_byte = byte_pos;
+                        }
+                        result_bytes = result_bytes.saturating_add(line_buf.len() as u64);
+                        if result_bytes > max_result_bytes {
+                            return Err(Error::InvalidInput {
+                                message: format!(
+                                    "Requested line range exceeds maximum allowed {} bytes",
+                                    max_result_bytes
+                                ),
+                            });
                         }
                         result_lines.push(line_buf.clone());
                         end_byte = byte_pos + bytes_read as u64;
@@ -2828,13 +3020,18 @@ impl FileTools {
         file.seek(std::io::SeekFrom::Start(start_byte))
             .await
             .map_err(Error::io)?;
-        let read_len =
-            usize::try_from(file_size - start_byte).map_err(|_| Error::InvalidInput {
+        let tail_len = file_size - start_byte;
+        if tail_len > self.config.max_file_size {
+            return Err(Error::InvalidInput {
                 message: format!(
-                    "Tail content {} bytes exceeds maximum addressable size",
-                    file_size - start_byte
+                    "Tail content of {tail_len} bytes exceeds maximum allowed {} bytes",
+                    self.config.max_file_size
                 ),
-            })?;
+            });
+        }
+        let read_len = usize::try_from(tail_len).map_err(|_| Error::InvalidInput {
+            message: format!("Tail content {tail_len} bytes exceeds addressable size"),
+        })?;
         let mut buffer = vec![0u8; read_len];
         file.read_exact(&mut buffer).await.map_err(Error::io)?;
 
@@ -3294,6 +3491,83 @@ fn format_bytes(bytes: u64) -> String {
     format!("{:.2} {}", size, UNITS[unit_index])
 }
 
+fn utf8_snippet(content: &str, start: usize, end: usize) -> String {
+    let start = floor_char_boundary(content, start.min(content.len()));
+    let end = ceil_char_boundary(content, end.min(content.len()));
+    content[start..end].to_string()
+}
+
+fn floor_char_boundary(content: &str, mut idx: usize) -> usize {
+    while idx > 0 && !content.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(content: &str, mut idx: usize) -> usize {
+    while idx < content.len() && !content.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir),
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => normalized.push(name),
+        }
+    }
+    normalized
+}
+
+fn canonicalize_with_missing(path: &Path, working_dir: &Path) -> Result<PathBuf> {
+    let mut ancestor = path.to_path_buf();
+    let mut suffix = Vec::new();
+
+    loop {
+        match ancestor.canonicalize() {
+            Ok(mut canonical) => {
+                for component in suffix.iter().rev() {
+                    canonical.push(component);
+                }
+                if canonical.starts_with(working_dir) {
+                    return Ok(canonical);
+                }
+                return Err(Error::path_traversal(canonical));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // `canonicalize` cannot resolve a broken symlink. Do not let
+                // a write follow it later.
+                if ancestor
+                    .symlink_metadata()
+                    .map(|metadata| metadata.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(Error::path_traversal(path.to_path_buf()));
+                }
+
+                let Some(name) = ancestor.file_name() else {
+                    return Err(Error::path_traversal(path.to_path_buf()));
+                };
+                suffix.push(name.to_os_string());
+                if !ancestor.pop() {
+                    return Err(Error::path_traversal(path.to_path_buf()));
+                }
+            }
+            Err(error) => return Err(Error::io(error)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3351,6 +3625,30 @@ mod tests {
 
         let result = tools.read_file("large.txt").await;
         assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("exceeds maximum"));
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_enforces_size_limit_before_reading() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let tools = FileTools::with_config(
+            temp_dir.path(),
+            FileToolsConfig {
+                max_file_size: 8,
+                ..Default::default()
+            },
+        );
+        std::fs::write(temp_dir.path().join("large.txt"), "more than eight bytes").unwrap();
+
+        let result = tools
+            .edit_file(
+                "large.txt",
+                "<<<<<<< SEARCH\nmore\n=======\nless\n>>>>>>> REPLACE",
+                None,
+                false,
+            )
+            .await;
+
         assert!(result.unwrap_err().to_string().contains("exceeds maximum"));
     }
 

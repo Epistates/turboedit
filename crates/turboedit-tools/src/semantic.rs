@@ -67,13 +67,21 @@ impl Language {
                 (class_definition name: (identifier) @name) @item
             "#
             }
-            Self::Javascript | Self::Typescript => {
+            Self::Javascript => {
                 r#"
                 (function_declaration name: (identifier) @name) @item
                 (class_declaration name: (identifier) @name) @item
                 (method_definition name: (property_identifier) @name) @item
                 (variable_declarator name: (identifier) @name value: (arrow_function)) @item
             "#
+            }
+            Self::Typescript => {
+                r#"
+                (function_declaration name: (identifier) @name) @item
+                (class_declaration name: (type_identifier) @name) @item
+                (method_definition name: (property_identifier) @name) @item
+                (variable_declarator name: (identifier) @name value: (arrow_function)) @item
+                "#
             }
             Self::Go => {
                 r#"
@@ -82,7 +90,35 @@ impl Language {
                 (method_declaration name: (field_identifier) @name) @item
             "#
             }
-            _ => "(function_item name: (identifier) @name) @item",
+            Self::CSharp => {
+                r#"
+                (method_declaration name: (identifier) @name) @item
+                (constructor_declaration name: (identifier) @name) @item
+                (class_declaration name: (identifier) @name) @item
+                (interface_declaration name: (identifier) @name) @item
+                (struct_declaration name: (identifier) @name) @item
+                (record_declaration name: (identifier) @name) @item
+                "#
+            }
+            Self::Cpp => {
+                r#"
+                (function_definition declarator: (function_declarator declarator: (identifier) @name)) @item
+                (function_definition declarator: (function_declarator declarator: (field_identifier) @name)) @item
+                (class_specifier name: (type_identifier) @name) @item
+                (struct_specifier name: (type_identifier) @name) @item
+                (namespace_definition name: (namespace_identifier) @name) @item
+                "#
+            }
+            Self::Java => {
+                r#"
+                (method_declaration name: (identifier) @name) @item
+                (constructor_declaration name: (identifier) @name) @item
+                (class_declaration name: (identifier) @name) @item
+                (interface_declaration name: (identifier) @name) @item
+                (enum_declaration name: (identifier) @name) @item
+                (record_declaration name: (identifier) @name) @item
+                "#
+            }
         }
     }
 }
@@ -130,7 +166,7 @@ impl SemanticEngine {
             let mut start_line = 0;
             let mut end_line = 0;
 
-            for capture in m.captures {
+            for capture in m.captures() {
                 let capture_name = query.capture_names()[capture.index as usize];
                 if capture_name == "name" {
                     name = content[capture.node.byte_range()].to_string();
@@ -169,4 +205,45 @@ pub struct SemanticItem {
     pub start_line: usize,
     /// 1-based end line
     pub end_line: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_queries_compile_and_find_symbols() {
+        let cases = [
+            ("rs", "fn hello() {}\nstruct Thing;", "hello"),
+            (
+                "py",
+                "def hello():\n    pass\nclass Thing:\n    pass",
+                "hello",
+            ),
+            ("js", "function hello() {}\nclass Thing {}", "hello"),
+            ("ts", "function hello(): void {}\nclass Thing {}", "hello"),
+            (
+                "go",
+                "package main\nfunc hello() {}\ntype Thing struct {}",
+                "hello",
+            ),
+            ("cs", "class Thing { void Hello() {} }", "Hello"),
+            (
+                "cpp",
+                "namespace demo { class Thing { public: void hello() {} }; }",
+                "hello",
+            ),
+            ("java", "class Thing { void hello() {} }", "hello"),
+        ];
+
+        for (extension, source, expected) in cases {
+            let items = SemanticEngine::new()
+                .analyze(source, extension)
+                .unwrap_or_else(|error| panic!("{extension} query failed: {error}"));
+            assert!(
+                items.iter().any(|item| item.name == expected),
+                "{extension} did not find {expected}: {items:?}"
+            );
+        }
+    }
 }

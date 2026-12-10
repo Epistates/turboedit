@@ -6,28 +6,22 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "LLM-optimized SEARCH/REPLACE edit engine with intelligent fuzzy matching and core error handling"
 keywords.workspace = true
 categories.workspace = true
-readme = "../../README.md"
+description.workspace = true
+readme = "README.md"
+publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-log.workspace = true
 sha2.workspace = true
 unicode-normalization.workspace = true
 # Best-in-class libraries
 ropey.workspace = true
 stringzilla.workspace = true
-similar.workspace = true
-dissimilar.workspace = true
 reconcile-text.workspace = true
 imbl.workspace = true
-gix-object.workspace = true
-gix-hash.workspace = true
 # Fuzzy matching
 strsim.workspace = true
 # Proper unified diff parsing

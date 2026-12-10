@@ -4,9 +4,8 @@
 //! - `ropey` for efficient text representation
 //! - `stringzilla` for SIMD-accelerated string search
 //! - `strsim` for fuzzy matching (Levenshtein distance)
-//! - `similar` for preview generation
 //! - `diffy` for proper unified diff parsing and patching
-//! - `reconcile-text` for 3-way merge
+//! - `reconcile-text` for conflict-free 3-way text reconciliation
 //! - `imbl` for efficient snapshots and rollback
 //!
 //! Key features:
@@ -14,7 +13,7 @@
 //! - Intelligent fuzzy matching with indentation normalization
 //! - Whitespace-tolerant matching as fallback
 //! - Levenshtein distance for near-match suggestions
-//! - Real 3-way merge with conflict detection
+//! - Three-way text reconciliation with a semantic-review caveat
 //! - Transaction-based editing with rollback support
 //! - Uses industry-standard libraries throughout
 
@@ -86,13 +85,13 @@ pub struct EditResult {
 /// Result of a 3-way merge operation
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergeResult {
-    /// Whether merge succeeded without conflicts
+    /// Whether reconciliation completed successfully.
     pub success: bool,
     /// Merged content
     pub merged_content: String,
-    /// Number of conflicts (0 if clean merge)
+    /// Compatibility field; conflict-free reconciliation reports zero.
     pub conflicts: usize,
-    /// Conflict markers in output (if any)
+    /// Compatibility field; conflict-free reconciliation leaves this empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_regions: Vec<ConflictRegion>,
     /// Base version hash
@@ -148,6 +147,83 @@ impl Default for EditConfig {
 #[derive(Clone)]
 pub struct EditEngine {
     config: EditConfig,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LineSpan {
+    start: usize,
+    /// End of the line content, excluding its `\n` or `\r\n` terminator.
+    content_end: usize,
+}
+
+/// Byte spans matching `str::lines()` semantics, including CRLF handling.
+fn line_spans(text: &str) -> Vec<LineSpan> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut start = 0;
+
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\n' {
+            continue;
+        }
+        let content_end = if index > start && bytes[index - 1] == b'\r' {
+            index - 1
+        } else {
+            index
+        };
+        spans.push(LineSpan { start, content_end });
+        start = index + 1;
+    }
+
+    if start < text.len() {
+        spans.push(LineSpan {
+            start,
+            content_end: text.len(),
+        });
+    }
+
+    spans
+}
+
+fn span_text<'a>(text: &'a str, span: &LineSpan) -> &'a str {
+    &text[span.start..span.content_end]
+}
+
+fn line_window(
+    text: &str,
+    spans: &[LineSpan],
+    start_line: usize,
+    line_count: usize,
+) -> (String, String, usize) {
+    let window_spans = &spans[start_line..start_line + line_count];
+    let comparison = window_spans
+        .iter()
+        .map(|span| span_text(text, span))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let matched = text[window_spans[0].start..window_spans[line_count - 1].content_end].to_string();
+    (comparison, matched, window_spans[0].start)
+}
+
+fn char_prefix(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn match_line_endings(text: &str, reference: &str) -> String {
+    let crlf = reference.matches("\r\n").count();
+    let lf = reference.matches('\n').count().saturating_sub(crlf);
+
+    if crlf > lf {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else if lf > 0 {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    }
 }
 
 impl EditEngine {
@@ -251,7 +327,14 @@ impl EditEngine {
             if let Some(pos) = content[offset..].sz_find(search) {
                 let absolute_pos = offset + pos;
                 positions.push(absolute_pos);
-                offset = absolute_pos + search.len();
+                // Advance one UTF-8 scalar so overlapping occurrences are
+                // still reported as ambiguous (e.g. "aa" in "aaa").
+                offset = absolute_pos
+                    + content[absolute_pos..]
+                        .chars()
+                        .next()
+                        .map(char::len_utf8)
+                        .unwrap_or(1);
             } else {
                 break;
             }
@@ -263,27 +346,37 @@ impl EditEngine {
     /// Normalize indentation by converting to a canonical form
     /// Preserves relative indentation but normalizes the base level
     fn normalize_indentation(&self, text: &str) -> String {
-        let lines: Vec<&str> = text.lines().collect();
-        if lines.is_empty() {
-            return String::new();
+        fn leading_whitespace_chars(line: &str) -> usize {
+            line.chars().take_while(|ch| ch.is_whitespace()).count()
         }
 
-        // Find minimum non-empty line indentation
+        fn strip_chars(line: &str, count: usize) -> &str {
+            if count == 0 {
+                return line;
+            }
+            let byte = line
+                .char_indices()
+                .nth(count)
+                .map(|(index, _)| index)
+                .unwrap_or(line.len());
+            &line[byte..]
+        }
+
+        let lines: Vec<&str> = text.lines().collect();
         let min_indent = lines
             .iter()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.len() - l.trim_start().len())
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| leading_whitespace_chars(line))
             .min()
             .unwrap_or(0);
 
-        // Remove the base indentation from all lines
         lines
             .iter()
-            .map(|l| {
-                if l.len() >= min_indent {
-                    &l[min_indent..]
+            .map(|line| {
+                if line.trim().is_empty() {
+                    String::new()
                 } else {
-                    l.trim_start()
+                    strip_chars(line, min_indent).to_string()
                 }
             })
             .collect::<Vec<_>>()
@@ -295,246 +388,213 @@ impl EditEngine {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// Find a match using multiple strategies with fallback
+    fn select_fallback_match(&self, matches: Vec<SearchResult>) -> Result<Option<SearchResult>> {
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        if matches.len() > 1 && !self.config.allow_ambiguous {
+            return Err(Error::AmbiguousMatch {
+                count: matches.len(),
+                positions: matches.iter().map(|result| result.position).collect(),
+            });
+        }
+        Ok(matches.into_iter().next())
+    }
+
+    /// Find a match using multiple strategies with fallback.
+    ///
+    /// Every fallback strategy is ambiguity-aware: if more than one window
+    /// matches and `allow_ambiguous` is false, the caller receives an
+    /// `AmbiguousMatch` error instead of a silent first-match edit.
     fn find_match_with_fallback(&self, content: &str, search: &str) -> Result<SearchResult> {
         // Strategy 1: Exact match (SIMD-accelerated)
         let exact_matches = self.find_all_exact_matches(content, search);
-        if exact_matches.len() == 1 {
+        if exact_matches.len() == 1 || (!exact_matches.is_empty() && self.config.allow_ambiguous) {
             return Ok(SearchResult {
                 position: exact_matches[0],
                 strategy: MatchStrategy::Exact,
                 matched_text: search.to_string(),
             });
-        } else if exact_matches.len() > 1 && !self.config.allow_ambiguous {
+        }
+        if !exact_matches.is_empty() {
             return Err(Error::AmbiguousMatch {
                 count: exact_matches.len(),
                 positions: exact_matches,
             });
-        } else if !exact_matches.is_empty() && self.config.allow_ambiguous {
-            return Ok(SearchResult {
-                position: exact_matches[0],
-                strategy: MatchStrategy::Exact,
-                matched_text: search.to_string(),
-            });
         }
 
+        let spans = line_spans(content);
+        let content_lines: Vec<&str> = spans.iter().map(|span| span_text(content, span)).collect();
+        let search_line_count = search.lines().count();
+
         // Strategy 2: Indentation-normalized match
-        if self.config.normalize_indentation {
+        if self.config.normalize_indentation
+            && search_line_count > 0
+            && search_line_count <= spans.len()
+        {
             let normalized_search = self.normalize_indentation(search);
-            let content_lines: Vec<&str> = content.lines().collect();
-            let search_line_count = search.lines().count();
+            let mut matches = Vec::new();
 
-            for i in 0..content_lines.len().saturating_sub(search_line_count - 1) {
-                let window: String = content_lines[i..i + search_line_count].join("\n");
-                let normalized_window = self.normalize_indentation(&window);
-
-                if normalized_window == normalized_search {
-                    // Find the byte position of this line
-                    let position = content_lines[..i]
-                        .iter()
-                        .map(|l| l.len() + 1)
-                        .sum::<usize>();
-                    return Ok(SearchResult {
+            for index in 0..=content_lines.len() - search_line_count {
+                let (comparison, matched, position) =
+                    line_window(content, &spans, index, search_line_count);
+                if self.normalize_indentation(&comparison) == normalized_search {
+                    matches.push(SearchResult {
                         position,
                         strategy: MatchStrategy::IndentationNormalized,
-                        matched_text: window,
+                        matched_text: matched,
                     });
                 }
+            }
+
+            if let Some(result) = self.select_fallback_match(matches)? {
+                return Ok(result);
             }
         }
 
         // Strategy 3: Whitespace-normalized match
-        if self.config.normalize_whitespace {
+        if self.config.normalize_whitespace && search_line_count > 0 {
             let normalized_search = self.normalize_whitespace(search);
-            let content_lines: Vec<&str> = content.lines().collect();
-            let search_line_count = search.lines().count();
+            let mut matches = Vec::new();
 
-            // First try matching with same line count
-            for i in 0..content_lines.len().saturating_sub(search_line_count - 1) {
-                let window: String = content_lines[i..i + search_line_count].join("\n");
-                let normalized_window = self.normalize_whitespace(&window);
-
-                if normalized_window == normalized_search {
-                    let position = content_lines[..i]
-                        .iter()
-                        .map(|l| l.len() + 1)
-                        .sum::<usize>();
-                    return Ok(SearchResult {
-                        position,
-                        strategy: MatchStrategy::WhitespaceNormalized,
-                        matched_text: window,
-                    });
+            // First try matching with the same line count.
+            if search_line_count <= spans.len() {
+                for index in 0..=content_lines.len() - search_line_count {
+                    let (comparison, matched, position) =
+                        line_window(content, &spans, index, search_line_count);
+                    if self.normalize_whitespace(&comparison) == normalized_search {
+                        matches.push(SearchResult {
+                            position,
+                            strategy: MatchStrategy::WhitespaceNormalized,
+                            matched_text: matched,
+                        });
+                    }
                 }
             }
 
-            // Try matching multi-line content against single-line search
-            // by collapsing all whitespace
-            if search_line_count == 1 {
+            // A single-line search may intentionally match a wrapped
+            // multi-line value. Bound the window to avoid pathological work.
+            if matches.is_empty() && search_line_count == 1 {
                 for window_size in 2..=content_lines.len().min(10) {
-                    for i in 0..=content_lines.len().saturating_sub(window_size) {
-                        let window: String = content_lines[i..i + window_size].join("\n");
-                        let normalized_window = self.normalize_whitespace(&window);
-
-                        if normalized_window == normalized_search {
-                            let position = if i == 0 {
-                                0
-                            } else {
-                                content_lines[..i]
-                                    .iter()
-                                    .map(|l| l.len() + 1)
-                                    .sum::<usize>()
-                            };
-                            return Ok(SearchResult {
+                    for index in 0..=content_lines.len() - window_size {
+                        let (comparison, matched, position) =
+                            line_window(content, &spans, index, window_size);
+                        if self.normalize_whitespace(&comparison) == normalized_search {
+                            matches.push(SearchResult {
                                 position,
                                 strategy: MatchStrategy::WhitespaceNormalized,
-                                matched_text: window,
+                                matched_text: matched,
                             });
                         }
                     }
                 }
             }
+
+            if let Some(result) = self.select_fallback_match(matches)? {
+                return Ok(result);
+            }
         }
 
         // Strategy 4: Fuzzy matching with Levenshtein distance
         if self.config.enable_fuzzy_matching
-            && let Some(result) = self.find_fuzzy_match(content, search)
+            && let Some(result) = self.find_fuzzy_match(content, search)?
         {
             return Ok(result);
         }
 
-        // No match found
-        Err(Error::SearchNotFound(
-            search[..search.len().min(100)].to_string(),
-        ))
+        Err(Error::SearchNotFound(char_prefix(search, 100)))
     }
 
-    /// Find a fuzzy match using Levenshtein distance
+    /// Find a fuzzy match using Levenshtein distance.
     ///
-    /// Optimizations applied:
-    /// - Quick pre-filter using first/last line similarity
-    /// - Length difference check to skip obviously non-matching windows
-    /// - Early termination on perfect or near-perfect matches
-    fn find_fuzzy_match(&self, content: &str, search: &str) -> Option<SearchResult> {
+    /// The best candidate wins when `allow_ambiguous` is set. Otherwise, tied
+    /// best candidates are reported as ambiguous rather than silently editing
+    /// an arbitrary window.
+    fn find_fuzzy_match(&self, content: &str, search: &str) -> Result<Option<SearchResult>> {
         use strsim::levenshtein;
 
-        let content_lines: Vec<&str> = content.lines().collect();
+        let spans = line_spans(content);
+        let content_lines: Vec<&str> = spans.iter().map(|span| span_text(content, span)).collect();
         let search_lines: Vec<&str> = search.lines().collect();
         let search_line_count = search_lines.len();
 
-        if search_line_count == 0 || content_lines.is_empty() {
-            return None;
+        if search_line_count == 0
+            || content_lines.is_empty()
+            || search_line_count > content_lines.len()
+        {
+            return Ok(None);
         }
 
-        // Pre-compute search characteristics for faster filtering
-        let search_len = search.len();
-        let search_first_line = search_lines.first().map(|s| s.trim()).unwrap_or("");
-        let search_last_line = search_lines.last().map(|s| s.trim()).unwrap_or("");
+        let search_char_len = search.chars().count();
 
-        let mut best_match: Option<(usize, usize, f64, String)> = None;
+        let mut best_match: Option<SearchResult> = None;
+        let mut tied_matches: Vec<SearchResult> = Vec::new();
 
-        // Slide a window over content lines
-        for i in 0..content_lines.len().saturating_sub(search_line_count - 1) {
-            // Quick pre-filter: check if first and last lines have any common prefix
-            // This avoids expensive Levenshtein on obviously non-matching windows
-            let window_first = content_lines[i].trim();
-            let window_last = content_lines[i + search_line_count - 1].trim();
+        for index in 0..=content_lines.len() - search_line_count {
+            let (comparison, matched, position) =
+                line_window(content, &spans, index, search_line_count);
 
-            // Skip if first/last lines are completely different (no common prefix at all)
-            let first_common = window_first
-                .chars()
-                .zip(search_first_line.chars())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let last_common = window_last
-                .chars()
-                .zip(search_last_line.chars())
-                .take_while(|(a, b)| a == b)
-                .count();
-
-            // If both first and last lines have no common prefix at all, skip this window
-            // (unless they're very short lines where this heuristic isn't reliable)
-            if first_common == 0 && search_first_line.len() > 3 && window_first.len() > 3 {
-                continue;
-            }
-            if last_common == 0 && search_last_line.len() > 3 && window_last.len() > 3 {
-                continue;
-            }
-
-            let window: String = content_lines[i..i + search_line_count].join("\n");
-
-            // Quick length check: if lengths differ by more than max distance, skip
-            let len_diff = (window.len() as isize - search_len as isize).unsigned_abs();
+            let len_diff =
+                (comparison.chars().count() as isize - search_char_len as isize).unsigned_abs();
             if len_diff > self.config.max_levenshtein_distance {
                 continue;
             }
 
-            let distance = levenshtein(&window, search);
-
-            // Early termination: if we found a perfect match, return immediately
-            if distance == 0 {
-                let position = if i == 0 {
-                    0
-                } else {
-                    content_lines[..i]
-                        .iter()
-                        .map(|l| l.len() + 1)
-                        .sum::<usize>()
-                };
-                return Some(SearchResult {
-                    position,
-                    strategy: MatchStrategy::Fuzzy {
-                        distance: 0,
-                        similarity: 1.0,
-                    },
-                    matched_text: window,
-                });
+            let distance = levenshtein(&comparison, search);
+            if distance > self.config.max_levenshtein_distance {
+                continue;
             }
 
-            // Check if within acceptable distance
-            if distance <= self.config.max_levenshtein_distance {
-                let max_len = window.len().max(search.len());
-                let similarity = if max_len > 0 {
-                    1.0 - (distance as f64 / max_len as f64)
-                } else {
-                    1.0
-                };
-
-                if similarity >= self.config.min_similarity_ratio {
-                    // Calculate byte position
-                    let position = if i == 0 {
-                        0
-                    } else {
-                        content_lines[..i]
-                            .iter()
-                            .map(|l| l.len() + 1)
-                            .sum::<usize>()
-                    };
-
-                    // Keep the best match
-                    if best_match.is_none()
-                        || similarity > best_match.as_ref().map(|m| m.2).unwrap_or(0.0)
-                    {
-                        best_match = Some((position, distance, similarity, window.clone()));
-
-                        // Early termination: if similarity is very high, stop searching
-                        if similarity >= 0.98 {
-                            break;
-                        }
-                    }
-                }
+            let max_len = comparison.chars().count().max(search_char_len);
+            let similarity = if max_len > 0 {
+                1.0 - (distance as f64 / max_len as f64)
+            } else {
+                1.0
+            };
+            if similarity < self.config.min_similarity_ratio {
+                continue;
             }
-        }
 
-        best_match.map(
-            |(position, distance, similarity, matched_text)| SearchResult {
+            let candidate = SearchResult {
                 position,
                 strategy: MatchStrategy::Fuzzy {
                     distance,
                     similarity,
                 },
-                matched_text,
-            },
-        )
+                matched_text: matched,
+            };
+
+            match &best_match {
+                None => best_match = Some(candidate),
+                Some(best) => {
+                    let best_similarity = match best.strategy {
+                        MatchStrategy::Fuzzy { similarity, .. } => similarity,
+                        _ => 0.0,
+                    };
+                    if similarity > best_similarity + f64::EPSILON {
+                        best_match = Some(candidate);
+                        tied_matches.clear();
+                    } else if (similarity - best_similarity).abs() <= f64::EPSILON {
+                        tied_matches.push(candidate);
+                    }
+                }
+            }
+        }
+
+        let Some(best) = best_match else {
+            return Ok(None);
+        };
+
+        if !tied_matches.is_empty() && !self.config.allow_ambiguous {
+            let mut positions = vec![best.position];
+            positions.extend(tied_matches.iter().map(|result| result.position));
+            return Err(Error::AmbiguousMatch {
+                count: positions.len(),
+                positions,
+            });
+        }
+
+        Ok(Some(best))
     }
 
     /// Apply SEARCH/REPLACE blocks to content
@@ -554,7 +614,10 @@ impl EditEngine {
             // Find match using fallback strategies
             let search_result = self
                 .find_match_with_fallback(&current_content, &block.search)
-                .map_err(|e| Error::Other(format!("Block {} failed: {}", idx + 1, e)))?;
+                .map_err(|error| match error {
+                    Error::AmbiguousMatch { .. } | Error::SearchNotFound(_) => error,
+                    other => Error::Other(format!("Block {} failed: {}", idx + 1, other)),
+                })?;
 
             // Add warning if not exact match
             match &search_result.strategy {
@@ -586,15 +649,24 @@ impl EditEngine {
 
             strategies.push(search_result.strategy);
 
-            // Convert byte positions to char positions for ropey
-            let char_pos = current_content[..search_result.position].chars().count();
-            let search_char_len = search_result.matched_text.chars().count();
+            let match_end = search_result.position + search_result.matched_text.len();
+            if !current_content.is_char_boundary(search_result.position)
+                || !current_content.is_char_boundary(match_end)
+            {
+                return Err(Error::Other(format!(
+                    "Block {} produced an invalid UTF-8 match boundary",
+                    idx + 1
+                )));
+            }
 
-            // Remove old content (ropey uses char indices)
-            rope.remove(char_pos..char_pos + search_char_len);
+            // Ropey addresses text by char index; convert the validated byte span.
+            let char_pos = rope.byte_to_char(search_result.position);
+            let char_end = rope.byte_to_char(match_end);
+            rope.remove(char_pos..char_end);
 
-            // Insert new content
-            rope.insert(char_pos, &block.replace);
+            // Insert new content, preserving the file's dominant line ending.
+            let replacement = match_line_endings(&block.replace, &current_content);
+            rope.insert(char_pos, &replacement);
         }
 
         Ok((rope.to_string(), warnings, strategies))
@@ -607,6 +679,20 @@ impl EditEngine {
         blocks: &[SearchReplaceBlock],
         dry_run: bool,
     ) -> Result<EditResult> {
+        self.apply_edits_with_content(content, blocks, dry_run)
+            .map(|(result, _)| result)
+    }
+
+    /// Apply edits once and return both their metadata and resulting content.
+    ///
+    /// Callers that persist a non-dry-run edit should write the returned
+    /// content so validation and persistence use exactly the same result.
+    pub fn apply_edits_with_content(
+        &self,
+        content: &str,
+        blocks: &[SearchReplaceBlock],
+        dry_run: bool,
+    ) -> Result<(EditResult, String)> {
         let old_hash = compute_hash(content);
 
         // Apply blocks to get new content and metadata
@@ -621,7 +707,7 @@ impl EditEngine {
 
         let new_hash = compute_hash(&new_content);
 
-        Ok(EditResult {
+        let result = EditResult {
             success: true,
             old_hash,
             new_hash,
@@ -630,7 +716,9 @@ impl EditEngine {
             diff_preview,
             warnings,
             match_strategies: strategies,
-        })
+        };
+
+        Ok((result, new_content))
     }
 
     /// Generate a proper unified diff using diffy
@@ -640,171 +728,31 @@ impl EditEngine {
         patch.to_string()
     }
 
-    /// Perform a 3-way merge using similar
-    /// This is a simplified 3-way merge that handles non-conflicting changes
+    /// Perform a conflict-free 3-way merge using `reconcile-text`.
+    ///
+    /// Both sides' edits are preserved and reconciled at line granularity.
+    /// `MergeResult::conflicts` is retained for API compatibility and is zero
+    /// for a successful reconciliation; semantic conflicts still require
+    /// tests/review.
     pub fn three_way_merge(&self, base: &str, ours: &str, theirs: &str) -> Result<MergeResult> {
-        // Note: We use a simpler line-by-line approach instead of the TextDiff algorithm
-        // for more predictable merge results
-
         let base_hash = compute_hash(base);
-
-        let base_lines: Vec<&str> = base.lines().collect();
-        let ours_lines: Vec<&str> = ours.lines().collect();
-        let theirs_lines: Vec<&str> = theirs.lines().collect();
-
-        let mut merged_lines: Vec<String> = Vec::new();
-        let mut conflicts = 0;
-        let mut conflict_regions = Vec::new();
-
-        // Track which lines changed in ours and theirs (line index -> new content)
-        let mut ours_modified: std::collections::HashMap<usize, String> =
-            std::collections::HashMap::new();
-        let mut ours_deleted: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let mut theirs_modified: std::collections::HashMap<usize, String> =
-            std::collections::HashMap::new();
-        let mut theirs_deleted: std::collections::HashSet<usize> = std::collections::HashSet::new();
-
-        // Simple line-by-line comparison for ours
-        for (i, base_line) in base_lines.iter().enumerate() {
-            if i < ours_lines.len() {
-                if ours_lines[i] != *base_line {
-                    ours_modified.insert(i, ours_lines[i].to_string());
-                }
-            } else {
-                ours_deleted.insert(i);
-            }
-        }
-
-        // Simple line-by-line comparison for theirs
-        for (i, base_line) in base_lines.iter().enumerate() {
-            if i < theirs_lines.len() {
-                if theirs_lines[i] != *base_line {
-                    theirs_modified.insert(i, theirs_lines[i].to_string());
-                }
-            } else {
-                theirs_deleted.insert(i);
-            }
-        }
-
-        // Merge: apply non-conflicting changes
-        for (i, base_line) in base_lines.iter().enumerate() {
-            let ours_change = ours_modified.get(&i);
-            let theirs_change = theirs_modified.get(&i);
-            let ours_del = ours_deleted.contains(&i);
-            let theirs_del = theirs_deleted.contains(&i);
-
-            match (ours_change, theirs_change, ours_del, theirs_del) {
-                // No changes on either side
-                (None, None, false, false) => {
-                    merged_lines.push(base_line.to_string());
-                }
-                // Only ours modified
-                (Some(new_line), None, false, false) => {
-                    merged_lines.push(new_line.clone());
-                }
-                // Only theirs modified
-                (None, Some(new_line), false, false) => {
-                    merged_lines.push(new_line.clone());
-                }
-                // Both modified to same value
-                (Some(ours_val), Some(theirs_val), false, false) if ours_val == theirs_val => {
-                    merged_lines.push(ours_val.clone());
-                }
-                // Both modified to different values - conflict
-                (Some(ours_val), Some(theirs_val), false, false) => {
-                    conflicts += 1;
-                    conflict_regions.push(ConflictRegion {
-                        start_line: merged_lines.len(),
-                        end_line: merged_lines.len() + 5,
-                        ours: ours_val.clone(),
-                        theirs: theirs_val.clone(),
-                    });
-                    merged_lines.push("<<<<<<< OURS".to_string());
-                    merged_lines.push(ours_val.clone());
-                    merged_lines.push("=======".to_string());
-                    merged_lines.push(theirs_val.clone());
-                    merged_lines.push(">>>>>>> THEIRS".to_string());
-                }
-                // Ours deleted, theirs unchanged
-                (None, None, true, false) => {
-                    // Skip - line deleted
-                }
-                // Theirs deleted, ours unchanged
-                (None, None, false, true) => {
-                    // Skip - line deleted
-                }
-                // Both deleted
-                (None, None, true, true) => {
-                    // Skip - both deleted
-                }
-                // Ours modified, theirs deleted - conflict
-                (Some(ours_val), _, false, true) => {
-                    conflicts += 1;
-                    conflict_regions.push(ConflictRegion {
-                        start_line: merged_lines.len(),
-                        end_line: merged_lines.len() + 4,
-                        ours: ours_val.clone(),
-                        theirs: "[deleted]".to_string(),
-                    });
-                    merged_lines.push("<<<<<<< OURS".to_string());
-                    merged_lines.push(ours_val.clone());
-                    merged_lines.push("=======".to_string());
-                    merged_lines.push(">>>>>>> THEIRS".to_string());
-                }
-                // Theirs modified, ours deleted - conflict
-                (_, Some(theirs_val), true, false) => {
-                    conflicts += 1;
-                    conflict_regions.push(ConflictRegion {
-                        start_line: merged_lines.len(),
-                        end_line: merged_lines.len() + 4,
-                        ours: "[deleted]".to_string(),
-                        theirs: theirs_val.clone(),
-                    });
-                    merged_lines.push("<<<<<<< OURS".to_string());
-                    merged_lines.push("=======".to_string());
-                    merged_lines.push(theirs_val.clone());
-                    merged_lines.push(">>>>>>> THEIRS".to_string());
-                }
-                // Other edge cases - keep base
-                _ => {
-                    merged_lines.push(base_line.to_string());
-                }
-            }
-        }
-
-        // Handle new lines added at the end
-        for i in base_lines.len()..ours_lines.len().max(theirs_lines.len()) {
-            let ours_has = i < ours_lines.len();
-            let theirs_has = i < theirs_lines.len();
-
-            match (ours_has, theirs_has) {
-                (true, false) => {
-                    merged_lines.push(ours_lines[i].to_string());
-                }
-                (false, true) => {
-                    merged_lines.push(theirs_lines[i].to_string());
-                }
-                (true, true) => {
-                    if ours_lines[i] == theirs_lines[i] {
-                        merged_lines.push(ours_lines[i].to_string());
-                    } else {
-                        // Both added different lines - add both
-                        merged_lines.push(ours_lines[i].to_string());
-                        merged_lines.push(theirs_lines[i].to_string());
-                    }
-                }
-                (false, false) => {}
-            }
-        }
-
-        let merged = merged_lines.join("\n");
+        let left = reconcile_text::TextWithCursors::from(ours);
+        let right = reconcile_text::TextWithCursors::from(theirs);
+        let merged = reconcile_text::reconcile(
+            base,
+            &left,
+            &right,
+            &*reconcile_text::BuiltinTokenizer::Line,
+        )
+        .apply()
+        .text();
         let new_hash = compute_hash(&merged);
 
         Ok(MergeResult {
-            success: conflicts == 0,
+            success: true,
             merged_content: merged,
-            conflicts,
-            conflict_regions,
+            conflicts: 0,
+            conflict_regions: Vec::new(),
             base_hash,
             new_hash,
         })
@@ -871,8 +819,13 @@ impl EditEngine {
         use diffy::create_patch;
 
         let patch = create_patch(old, new);
-        // Add file headers manually since diffy doesn't support custom headers
-        format!("--- a/{}\n+++ b/{}\n{}", path, path, patch)
+        let rendered = patch.to_string();
+        // `diffy` renders default `original`/`modified` labels. Replace just
+        // those two header lines with the caller's path.
+        let body = rendered
+            .strip_prefix("--- original\n+++ modified\n")
+            .unwrap_or(&rendered);
+        format!("--- a/{path}\n+++ b/{path}\n{body}")
     }
 }
 
@@ -1023,6 +976,18 @@ new content
     }
 
     #[test]
+    fn test_overlapping_exact_matches_are_ambiguous() {
+        let engine = EditEngine::new();
+        match engine.find_match_with_fallback("aaa", "aa") {
+            Err(Error::AmbiguousMatch { count, positions }) => {
+                assert_eq!(count, 2);
+                assert_eq!(positions, vec![0, 1]);
+            }
+            other => panic!("expected overlapping matches to be ambiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_indentation_normalized_match() {
         let engine = EditEngine::new();
         let content = "    function foo() {\n        return 42;\n    }";
@@ -1059,6 +1024,16 @@ new content
     }
 
     #[test]
+    fn test_fuzzy_match_does_not_require_common_prefix() {
+        let engine = EditEngine::new();
+        let result = engine
+            .find_match_with_fallback("hello world", "xello world")
+            .unwrap();
+        assert!(matches!(result.strategy, MatchStrategy::Fuzzy { .. }));
+        assert_eq!(result.matched_text, "hello world");
+    }
+
+    #[test]
     fn test_ambiguous_match_fails() {
         let engine = EditEngine::new();
         let content = "test\ntest\ntest";
@@ -1086,6 +1061,23 @@ new content
         let (result, _warnings, _strategies) = engine.apply_blocks(content, &[block]).unwrap();
         assert!(result.contains("This is modified"));
         assert!(!result.contains("This is a test"));
+    }
+
+    #[test]
+    fn test_apply_edits_with_content_returns_validated_result() {
+        let engine = EditEngine::new();
+        let block = SearchReplaceBlock {
+            search: "old".to_string(),
+            replace: "new".to_string(),
+        };
+
+        let (result, content) = engine
+            .apply_edits_with_content("old", &[block], false)
+            .unwrap();
+
+        assert!(result.success);
+        assert_eq!(content, "new");
+        assert_eq!(result.new_hash, compute_hash(&content));
     }
 
     #[test]
@@ -1186,5 +1178,77 @@ new content
         let text = "    line1\n    line2\n        line3";
         let normalized = engine.normalize_indentation(text);
         assert_eq!(normalized, "line1\nline2\n    line3");
+    }
+
+    #[test]
+    fn test_normalize_indentation_is_char_boundary_safe() {
+        let engine = EditEngine::new();
+        let normalized = engine.normalize_indentation("\u{2003}foo\n bar");
+        assert_eq!(normalized, "foo\nbar");
+    }
+
+    #[test]
+    fn test_crlf_fallback_match_uses_real_byte_offsets() {
+        let engine = EditEngine::new();
+        let content = "fn main() {\r\n    let x = 1;\r\n    println!(\"{}\", x);\r\n}\r\n";
+        let block = SearchReplaceBlock {
+            search: "    let x = 1;\n    println!(\"{}\", x);".to_string(),
+            replace: "    let y = 2;\n    println!(\"{}\", y);".to_string(),
+        };
+
+        let (result, _, strategies) = engine.apply_blocks(content, &[block]).unwrap();
+        assert!(matches!(
+            strategies[0],
+            MatchStrategy::IndentationNormalized
+        ));
+        assert_eq!(
+            result,
+            "fn main() {\r\n    let y = 2;\r\n    println!(\"{}\", y);\r\n}\r\n"
+        );
+    }
+
+    #[test]
+    fn test_indentation_fallback_rejects_ambiguous_matches() {
+        let engine = EditEngine::new();
+        let content = "if first {\n        run();\n}\nif second {\n        run();\n}\n";
+        let block = SearchReplaceBlock {
+            search: "    run();".to_string(),
+            replace: "    stop();".to_string(),
+        };
+
+        assert!(matches!(
+            engine.apply_blocks(content, &[block]),
+            Err(Error::AmbiguousMatch { count: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn test_whitespace_fallback_rejects_ambiguous_matches() {
+        let engine = EditEngine::new();
+        let content = "header\na  b\nmiddle\na\tb\nfooter";
+        let block = SearchReplaceBlock {
+            search: "a b".to_string(),
+            replace: "c".to_string(),
+        };
+
+        assert!(matches!(
+            engine.apply_blocks(content, &[block]),
+            Err(Error::AmbiguousMatch { count: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn test_fuzzy_fallback_rejects_tied_matches() {
+        let engine = EditEngine::new();
+        let content = "hello worle\nhello worlf";
+        let block = SearchReplaceBlock {
+            search: "hello world".to_string(),
+            replace: "goodbye".to_string(),
+        };
+
+        assert!(matches!(
+            engine.apply_blocks(content, &[block]),
+            Err(Error::AmbiguousMatch { count: 2, .. })
+        ));
     }
 }

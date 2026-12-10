@@ -7,7 +7,8 @@
 //! Uses best-in-class Rust libraries:
 //! - `ropey` for efficient text representation
 //! - `stringzilla` for SIMD-accelerated search
-//! - `similar` for diff generation
+//! - `diffy` for unified diff generation and patch application
+//! - `reconcile-text` for conflict-free text reconciliation
 //! - `imbl` for efficient snapshots and rollback
 
 pub mod edit;

@@ -11,9 +11,22 @@ use turboedit_tools::{
 };
 use turbomcp::prelude::*;
 
-/// Convert ProtocolResult<Value> to McpResult<Value>
-fn protocol_to_mcp(result: ProtocolResult<serde_json::Value>) -> McpResult<serde_json::Value> {
-    result.map_err(|e| McpError::internal(e.to_string()))
+type ToolResult = McpResult<Json<serde_json::Value>>;
+
+/// Convert the CLI-compatible tool result into a structured MCP result.
+///
+/// `McpError` is not a `std::error::Error`, so policy control-flow errors are
+/// transported through the tool layer in [`turboedit_tools::McpProtocolError`].
+/// Recover them here so MRTR elicitation can propagate instead of becoming a
+/// generic tool failure.
+fn protocol_to_mcp(result: ProtocolResult<serde_json::Value>) -> ToolResult {
+    match result {
+        Ok(value) => Ok(Json(value)),
+        Err(error) => match error.downcast::<turboedit_tools::McpProtocolError>() {
+            Ok(protocol_error) => Err(protocol_error.0),
+            Err(error) => Err(McpError::internal(error.to_string())),
+        },
+    }
 }
 
 /// TurboEdit MCP Server - General-purpose file editing
@@ -29,12 +42,20 @@ impl TurboEditServer {
     }
 
     /// Create new server with a specific policy configuration.
-    pub fn with_policy(
-        working_dir: impl AsRef<std::path::Path>,
-        policy: PolicyConfig,
-    ) -> Self {
+    pub fn with_policy(working_dir: impl AsRef<std::path::Path>, policy: PolicyConfig) -> Self {
         let file_tools = FileTools::new(working_dir);
         let mcp_tools = McpTools::with_policy(file_tools, policy);
+        Self {
+            mcp_tools: Arc::new(RwLock::new(mcp_tools)),
+        }
+    }
+
+    /// Create a schema-only server that never opens the persistent snapshot
+    /// database. Used by `list-tools` so introspection cannot mutate the
+    /// workspace.
+    pub fn ephemeral(working_dir: impl AsRef<std::path::Path>) -> Self {
+        let file_tools = FileTools::ephemeral(working_dir);
+        let mcp_tools = McpTools::with_policy(file_tools, PolicyConfig::default());
         Self {
             mcp_tools: Arc::new(RwLock::new(mcp_tools)),
         }
@@ -57,26 +78,19 @@ impl Default for TurboEditServer {
     }
 }
 
-#[turbomcp::server(
-    name = "turboedit",
-    version = "0.3.0"
-)]
+#[turbomcp::server(name = "turboedit", version = "0.4.0")]
 #[allow(non_snake_case)]
 impl TurboEditServer {
     /// Read file contents
     #[tool(description = "Read complete contents of a file")]
-    async fn turboedit__read_file(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__read_file(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.read_file(path).await)
     }
 
     /// Write file contents
     #[tool(description = "Write or overwrite file contents (creates parent directories as needed)")]
-    async fn turboedit__write_file(
-        &self,
-        path: String,
-        content: String,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__write_file(&self, path: String, content: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.write_file(path, content).await)
     }
@@ -91,7 +105,7 @@ impl TurboEditServer {
         edits: String,
         expected_hash: Option<String>,
         dry_run: Option<bool>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(
             tools
@@ -102,56 +116,56 @@ impl TurboEditServer {
 
     /// Delete file
     #[tool(description = "Permanently delete a file (idempotent - succeeds if file doesn't exist)")]
-    async fn turboedit__delete_file(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__delete_file(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.delete_file(path).await)
     }
 
     /// Move or rename file
     #[tool(description = "Move or rename a file (creates parent directories as needed)")]
-    async fn turboedit__move_file(&self, from: String, to: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__move_file(&self, from: String, to: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.move_file(from, to).await)
     }
 
     /// Copy file
     #[tool(description = "Copy a file to a new location (creates parent directories as needed)")]
-    async fn turboedit__copy_file(&self, from: String, to: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__copy_file(&self, from: String, to: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.copy_file(from, to).await)
     }
 
     /// List directory contents
     #[tool(description = "List all files and directories in a directory")]
-    async fn turboedit__list_directory(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__list_directory(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.list_directory(path).await)
     }
 
     /// Create directory
     #[tool(description = "Create a directory (creates parent directories as needed)")]
-    async fn turboedit__create_directory(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__create_directory(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.create_directory(path).await)
     }
 
     /// Check if path exists
     #[tool(description = "Check if a file or directory exists")]
-    async fn turboedit__exists(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__exists(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.exists(path).await)
     }
 
     /// Check if path is a file
     #[tool(description = "Check if a path is a file (not a directory)")]
-    async fn turboedit__is_file(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__is_file(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.is_file(path).await)
     }
 
     /// Check if path is a directory
     #[tool(description = "Check if a path is a directory (not a file)")]
-    async fn turboedit__is_directory(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__is_directory(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.is_directory(path).await)
     }
@@ -160,36 +174,28 @@ impl TurboEditServer {
 
     /// Create a snapshot of file for rollback
     #[tool(description = "Create a snapshot of current file state for rollback capability")]
-    async fn turboedit__snapshot(
-        &self,
-        path: String,
-        message: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__snapshot(&self, path: String, message: Option<String>) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.snapshot(path, message).await)
     }
 
     /// Rollback file to a previous snapshot
     #[tool(description = "Restore file to a previous snapshot state")]
-    async fn turboedit__rollback(
-        &self,
-        path: String,
-        hash: String,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__rollback(&self, path: String, hash: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.rollback(path, hash).await)
     }
 
     /// List all snapshots for a file
     #[tool(description = "List all available snapshots for a file")]
-    async fn turboedit__list_snapshots(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__list_snapshots(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.list_snapshots(path).await)
     }
 
     /// Clear history for a file
     #[tool(description = "Clear all snapshot history for a file")]
-    async fn turboedit__clear_history(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__clear_history(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.clear_history(path).await)
     }
@@ -200,22 +206,14 @@ impl TurboEditServer {
     #[tool(
         description = "Search for a pattern in a file with SIMD acceleration. Returns all matches with line numbers and context"
     )]
-    async fn turboedit__find_in_file(
-        &self,
-        path: String,
-        pattern: String,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__find_in_file(&self, path: String, pattern: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.find_in_file(path, pattern).await)
     }
 
     /// Generate unified diff between two files
     #[tool(description = "Generate a unified diff showing differences between two files")]
-    async fn turboedit__diff_files(
-        &self,
-        path1: String,
-        path2: String,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__diff_files(&self, path1: String, path2: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.diff_files(path1, path2).await)
     }
@@ -227,25 +225,21 @@ impl TurboEditServer {
         path: String,
         hash1: String,
         hash2: String,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.diff_versions(path, hash1, hash2).await)
     }
 
     /// Get file statistics and metadata
     #[tool(description = "Get file statistics including size, timestamps, and permissions")]
-    async fn turboedit__file_stats(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__file_stats(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.file_stats(path).await)
     }
 
     /// Get directory tree structure
     #[tool(description = "Generate a tree view of directory structure up to specified depth")]
-    async fn turboedit__tree(
-        &self,
-        path: String,
-        max_depth: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__tree(&self, path: String, max_depth: Option<usize>) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.tree(path, max_depth).await)
     }
@@ -256,49 +250,45 @@ impl TurboEditServer {
     #[tool(
         description = "Read multiple files in a single operation. Returns results for all files with success/failure status"
     )]
-    async fn turboedit__batch_read(&self, paths: Vec<String>) -> McpResult<serde_json::Value> {
+    async fn turboedit__batch_read(&self, paths: Vec<String>) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.batch_read(paths).await)
     }
 
     /// Batch edit/write/delete operations
     #[tool(
-        description = "Perform multiple edit/write/delete operations in a single batch. Supports atomic multi-file refactors"
+        description = "Perform multiple edit/write/delete operations in a single batch. Returns per-operation success/failure details"
     )]
-    async fn turboedit__batch_edit(
-        &self,
-        operations: Vec<serde_json::Value>,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__batch_edit(&self, operations: Vec<serde_json::Value>) -> ToolResult {
         use turboedit_tools::BatchEditOp;
         let tools = self.mcp_tools.read().await;
-        // Convert JSON values to BatchEditOp
+        // Convert JSON values to BatchEditOp. Invalid operations must not be
+        // silently dropped because that turns malformed requests into partial
+        // successes.
         let ops: Vec<BatchEditOp> = operations
             .into_iter()
-            .filter_map(|v| serde_json::from_value(v).ok())
-            .collect();
+            .enumerate()
+            .map(|(idx, v)| {
+                serde_json::from_value(v).map_err(|e| {
+                    McpError::invalid_params(format!("invalid operation {}: {}", idx, e))
+                })
+            })
+            .collect::<Result<_, _>>()?;
         protocol_to_mcp(tools.batch_edit(ops).await)
     }
 
     /// Create a patch from new content
     #[tool(
-        description = "Create a unified diff patch comparing current file with new content using dissimilar"
+        description = "Create a unified diff patch comparing the current file with proposed content"
     )]
-    async fn turboedit__create_patch(
-        &self,
-        path: String,
-        new_content: String,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__create_patch(&self, path: String, new_content: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.create_patch(path, new_content).await)
     }
 
     /// Apply a patch to a file
     #[tool(description = "Apply a unified diff patch to a file")]
-    async fn turboedit__apply_patch(
-        &self,
-        path: String,
-        patch: String,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__apply_patch(&self, path: String, patch: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.apply_patch(path, patch).await)
     }
@@ -314,7 +304,7 @@ impl TurboEditServer {
         path: String,
         base_hash: String,
         their_content: String,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.merge_file(path, base_hash, their_content).await)
     }
@@ -329,7 +319,7 @@ impl TurboEditServer {
         directory: String,
         glob_pattern: Option<String>,
         max_depth: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(
             tools
@@ -344,7 +334,7 @@ impl TurboEditServer {
     #[tool(
         description = "Get information about the current working directory including path, permissions, and accessibility"
     )]
-    async fn turboedit__get_working_directory(&self) -> McpResult<serde_json::Value> {
+    async fn turboedit__get_working_directory(&self) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.get_working_dir().await)
     }
@@ -357,7 +347,7 @@ impl TurboEditServer {
         &self,
         pattern: Option<String>,
         options: Option<serde_json::Value>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         use turboedit_tools::ListFilesOptions;
         let tools = self.mcp_tools.read().await;
         // Convert JSON to ListFilesOptions
@@ -374,7 +364,7 @@ impl TurboEditServer {
         pattern: String,
         replacement: String,
         options: Option<serde_json::Value>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         use turboedit_tools::FindAndReplaceOptions;
         let tools = self.mcp_tools.read().await;
         let opts = options.and_then(|v| serde_json::from_value::<FindAndReplaceOptions>(v).ok());
@@ -389,7 +379,7 @@ impl TurboEditServer {
         &self,
         message: String,
         filters: Option<Vec<String>>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.create_workspace_snapshot(message, filters).await)
     }
@@ -398,17 +388,14 @@ impl TurboEditServer {
     #[tool(
         description = "Restore all files from a workspace snapshot (currently simplified - use individual file rollback)"
     )]
-    async fn turboedit__restore_workspace_snapshot(
-        &self,
-        workspace_hash: String,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__restore_workspace_snapshot(&self, workspace_hash: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.restore_workspace_snapshot(workspace_hash).await)
     }
 
     /// List all workspace snapshots
     #[tool(description = "List all workspace snapshots with metadata")]
-    async fn turboedit__list_workspace_snapshots(&self) -> McpResult<serde_json::Value> {
+    async fn turboedit__list_workspace_snapshots(&self) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.list_workspace_snapshots().await)
     }
@@ -417,25 +404,21 @@ impl TurboEditServer {
     #[tool(
         description = "Query a JSON file using JSONPath syntax (e.g., '$.package.version'). Returns the matching value(s)"
     )]
-    async fn turboedit__json_get(
-        &self,
-        path: String,
-        json_path: String,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__json_get(&self, path: String, json_path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.json_get(path, json_path).await)
     }
 
-    /// Set a value in a JSON file using JSONPath
+    /// Set a value in a JSON file using a dot/bracket path.
     #[tool(
-        description = "Update a specific value in a JSON file using JSONPath syntax. Creates intermediate objects as needed. Preserves formatting"
+        description = "Set a value using a dot/bracket path (for example $.server.port or $.items[0].name). Creates intermediate objects/arrays and rewrites canonical pretty JSON"
     )]
     async fn turboedit__json_set(
         &self,
         path: String,
         json_path: String,
         value: serde_json::Value,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.json_set(path, json_path, value).await)
     }
@@ -448,14 +431,15 @@ impl TurboEditServer {
     )]
     async fn turboedit__bulk_move(
         &self,
+        ctx: &CallToolContext,
         pattern: String,
         destination: String,
         options: Option<serde_json::Value>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         use turboedit_tools::BulkOperationOptions;
         let tools = self.mcp_tools.read().await;
         let opts = options.and_then(|v| serde_json::from_value::<BulkOperationOptions>(v).ok());
-        protocol_to_mcp(tools.bulk_move(pattern, destination, opts).await)
+        protocol_to_mcp(tools.bulk_move(Some(ctx), pattern, destination, opts).await)
     }
 
     /// Bulk delete files matching a pattern
@@ -464,23 +448,21 @@ impl TurboEditServer {
     )]
     async fn turboedit__bulk_delete(
         &self,
+        ctx: &CallToolContext,
         pattern: String,
         options: Option<serde_json::Value>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         use turboedit_tools::BulkOperationOptions;
         let tools = self.mcp_tools.read().await;
         let opts = options.and_then(|v| serde_json::from_value::<BulkOperationOptions>(v).ok());
-        protocol_to_mcp(tools.bulk_delete(pattern, opts).await)
+        protocol_to_mcp(tools.bulk_delete(Some(ctx), pattern, opts).await)
     }
 
     /// Find large files over a size threshold
     #[tool(
         description = "Find all files larger than a specified size threshold. Returns files sorted by size (largest first) with human-readable formatting"
     )]
-    async fn turboedit__find_large_files(
-        &self,
-        size_threshold_bytes: u64,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__find_large_files(&self, size_threshold_bytes: u64) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.find_large_files(size_threshold_bytes).await)
     }
@@ -489,7 +471,7 @@ impl TurboEditServer {
     #[tool(
         description = "Find all duplicate files in the workspace using BLAKE3 content hashing. Returns groups of duplicates sorted by wasted space"
     )]
-    async fn turboedit__find_duplicates(&self) -> McpResult<serde_json::Value> {
+    async fn turboedit__find_duplicates(&self) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.find_duplicates().await)
     }
@@ -498,20 +480,16 @@ impl TurboEditServer {
     #[tool(
         description = "Analyze code file to identify semantic blocks like functions, classes, and structs using tree-sitter. Supports Rust, Python, JS/TS, Go, C#, C++, and Java"
     )]
-    async fn turboedit__semantic_search(&self, path: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__semantic_search(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.semantic_search(path).await)
     }
 
     /// Merge JSON updates into a file
     #[tool(
-        description = "Merge JSON updates into a file. For objects: merges keys. For arrays: appends elements. Type-safe with validation"
+        description = "Apply an RFC 7396 JSON Merge Patch to a file. Objects merge recursively, arrays replace, and null removes a key"
     )]
-    async fn turboedit__json_merge(
-        &self,
-        path: String,
-        updates: serde_json::Value,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__json_merge(&self, path: String, updates: serde_json::Value) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.json_merge(path, updates).await)
     }
@@ -520,7 +498,7 @@ impl TurboEditServer {
     #[tool(
         description = "Get git repository status including current branch and file changes. Returns gracefully if not a git repository"
     )]
-    async fn turboedit__git_status(&self) -> McpResult<serde_json::Value> {
+    async fn turboedit__git_status(&self) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.git_status().await)
     }
@@ -528,18 +506,18 @@ impl TurboEditServer {
     // ==================== COMMAND EXECUTION ====================
 
     /// Run an arbitrary command. Routes through the permission policy: common
-    /// dev binaries (cargo, pnpm, python, go, git, …) auto-allow, denylisted
-    /// commands fail closed, everything else asks the user via MCP elicitation.
+    /// local build and inspection tools auto-allow, denylisted commands fail
+    /// closed, everything else asks the user via MCP elicitation.
     #[tool(
-        description = "Execute a process and capture stdout/stderr. Routes through the permission policy — risky commands prompt the user via MCP elicitation. Use for running tests, builds, linters, scripts. Args: command (binary), argv (positional args, e.g. [\"build\", \"--release\"]), options (cwd/env/stdin/timeout_secs/output_cap_bytes)"
+        description = "Execute a process and capture stdout/stderr. Routes through the permission policy — risky commands prompt the user via MCP elicitation. Use for running tests, builds, linters, scripts. Prefer typed git tools for git operations. Args: command (binary), argv (positional args, e.g. [\"build\", \"--release\"]), options (cwd/env/stdin/timeout_secs/output_cap_bytes)"
     )]
     async fn turboedit__exec(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         command: String,
         argv: Vec<String>,
         options: Option<serde_json::Value>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let opts: ExecOptions = options
             .map(serde_json::from_value)
             .transpose()
@@ -553,7 +531,7 @@ impl TurboEditServer {
     #[tool(
         description = "Locate a binary on PATH. Returns its absolute path or `found: false`. Read-only, no permission prompt."
     )]
-    async fn turboedit__which(&self, command: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__which(&self, command: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.which(command).await)
     }
@@ -562,7 +540,7 @@ impl TurboEditServer {
     #[tool(
         description = "Report OS, architecture, shell, PATH entries, and detected toolchain versions (rustc/cargo/node/python/go/git/docker). Read-only, no permission prompt. Useful at session start to know what's available."
     )]
-    async fn turboedit__env_info(&self) -> McpResult<serde_json::Value> {
+    async fn turboedit__env_info(&self) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.env_info().await)
     }
@@ -578,7 +556,7 @@ impl TurboEditServer {
         path: String,
         start_line: usize,
         end_line: Option<usize>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.read_lines(path, start_line, end_line).await)
     }
@@ -587,7 +565,7 @@ impl TurboEditServer {
     #[tool(
         description = "Read the first N lines of a file. Memory-efficient — streams from start."
     )]
-    async fn turboedit__head(&self, path: String, lines: usize) -> McpResult<serde_json::Value> {
+    async fn turboedit__head(&self, path: String, lines: usize) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.head(path, lines).await)
     }
@@ -596,7 +574,7 @@ impl TurboEditServer {
     #[tool(
         description = "Read the last N lines of a file. Memory-efficient — seeks from end. Use for log tails."
     )]
-    async fn turboedit__tail(&self, path: String, lines: usize) -> McpResult<serde_json::Value> {
+    async fn turboedit__tail(&self, path: String, lines: usize) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.tail(path, lines).await)
     }
@@ -610,7 +588,7 @@ impl TurboEditServer {
         path: String,
         start: u64,
         end: Option<u64>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.read_range(path, start, end).await)
     }
@@ -621,10 +599,7 @@ impl TurboEditServer {
     #[tool(
         description = "Generate `git diff`. Options: paths (limit to specific files), staged (true for `--staged`), base (compare against ref), context (lines of context). Read-only — no permission prompt."
     )]
-    async fn turboedit__git_diff(
-        &self,
-        options: Option<serde_json::Value>,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__git_diff(&self, options: Option<serde_json::Value>) -> ToolResult {
         let opts: GitDiffOptions = options
             .map(serde_json::from_value)
             .transpose()
@@ -638,11 +613,7 @@ impl TurboEditServer {
     #[tool(
         description = "Recent commits via `git log`. Returns hash, short_hash, author, ISO date, subject. Read-only."
     )]
-    async fn turboedit__git_log(
-        &self,
-        limit: Option<usize>,
-        path: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__git_log(&self, limit: Option<usize>, path: Option<String>) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.git_log(limit, path).await)
     }
@@ -651,14 +622,14 @@ impl TurboEditServer {
     #[tool(
         description = "`git show REF` — full commit message + diff for a single revision. Read-only."
     )]
-    async fn turboedit__git_show(&self, reference: String) -> McpResult<serde_json::Value> {
+    async fn turboedit__git_show(&self, reference: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.git_show(reference).await)
     }
 
     /// List local & remote branches.
     #[tool(description = "List all local & remote branches with current-marker. Read-only.")]
-    async fn turboedit__git_branch_list(&self) -> McpResult<serde_json::Value> {
+    async fn turboedit__git_branch_list(&self) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.git_branch_list().await)
     }
@@ -667,11 +638,7 @@ impl TurboEditServer {
     #[tool(
         description = "`git blame` for a path. Optional `line` restricts output to a single line. Read-only."
     )]
-    async fn turboedit__git_blame(
-        &self,
-        path: String,
-        line: Option<u32>,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__git_blame(&self, path: String, line: Option<u32>) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.git_blame(path, line).await)
     }
@@ -682,11 +649,7 @@ impl TurboEditServer {
     #[tool(
         description = "`git add PATHS` — stage files. Routes through the permission policy as a GitWrite action."
     )]
-    async fn turboedit__git_add(
-        &self,
-        ctx: &RequestContext,
-        paths: Vec<String>,
-    ) -> McpResult<serde_json::Value> {
+    async fn turboedit__git_add(&self, ctx: &CallToolContext, paths: Vec<String>) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.git_add(Some(ctx), paths).await)
     }
@@ -697,9 +660,9 @@ impl TurboEditServer {
     )]
     async fn turboedit__git_commit(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         options: serde_json::Value,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let opts: GitCommitOptions = serde_json::from_value(options)
             .map_err(|e| McpError::invalid_params(format!("invalid options: {}", e)))?;
         let tools = self.mcp_tools.read().await;
@@ -712,10 +675,10 @@ impl TurboEditServer {
     )]
     async fn turboedit__git_checkout(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         target: String,
         create: Option<bool>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(
             tools
@@ -730,9 +693,9 @@ impl TurboEditServer {
     )]
     async fn turboedit__git_reset(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         options: Option<serde_json::Value>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let opts: GitResetOptions = options
             .map(serde_json::from_value)
             .transpose()
@@ -752,10 +715,10 @@ impl TurboEditServer {
     )]
     async fn turboedit__git_branch_create(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         name: String,
         start_point: Option<String>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.git_branch_create(Some(ctx), name, start_point).await)
     }
@@ -766,10 +729,10 @@ impl TurboEditServer {
     )]
     async fn turboedit__git_branch_delete(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         name: String,
         force: Option<bool>,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(
             tools
@@ -784,9 +747,9 @@ impl TurboEditServer {
     )]
     async fn turboedit__git_stash(
         &self,
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         options: serde_json::Value,
-    ) -> McpResult<serde_json::Value> {
+    ) -> ToolResult {
         let opts: GitStashOptions = serde_json::from_value(options)
             .map_err(|e| McpError::invalid_params(format!("invalid options: {}", e)))?;
         let tools = self.mcp_tools.read().await;
@@ -799,7 +762,7 @@ impl TurboEditServer {
     #[tool(
         description = "Get server health status, configuration, and capabilities. Use for monitoring and diagnostics"
     )]
-    async fn turboedit__health_check(&self) -> McpResult<serde_json::Value> {
+    async fn turboedit__health_check(&self) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.health_check().await)
     }

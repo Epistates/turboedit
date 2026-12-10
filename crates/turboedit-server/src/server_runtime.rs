@@ -1,14 +1,11 @@
-//! Boot the MCP server with a chosen transport.
-//!
-//! Extracted from `bin/main.rs` so the unified CLI dispatcher in [`crate::cli`]
-//! can reuse it without duplicating the logging/telemetry plumbing.
+//! Boot the MCP server with the selected TurboMCP 4 transport.
 
 use std::path::PathBuf;
 
 use opentelemetry::global;
+#[cfg(not(feature = "otlp"))]
 use opentelemetry_sdk::metrics::SdkMeterProvider;
-use turbomcp_server::McpHandlerExt;
-use turbomcp_telemetry::TelemetryConfig;
+use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 use crate::TurboEditServer;
 use crate::cli::ServeArgs;
@@ -16,45 +13,43 @@ use turboedit_tools::PolicyConfig;
 
 /// Run the MCP server with the chosen transport.
 ///
-/// Returns once the transport stops accepting connections (clean shutdown).
+/// Returns once the transport shuts down cleanly.
 pub async fn run(
     working_dir: PathBuf,
     policy: PolicyConfig,
     args: ServeArgs,
     log_level: &str,
 ) -> anyhow::Result<()> {
-    let _telemetry_guard = if args.transport == "stdio" {
-        // STDIO: structured JSON logs to stderr so they don't corrupt the
-        // protocol stream on stdout.
-        let cfg = TelemetryConfig::builder()
-            .service_name("turboedit")
-            .service_version(env!("CARGO_PKG_VERSION"))
-            .log_level(log_level.to_string())
-            .build();
-        Some(cfg.init().map_err(|e| anyhow::anyhow!("telemetry init: {}", e))?)
-    } else {
-        use simple_logger::SimpleLogger;
-        let level = match log_level {
-            "trace" => log::LevelFilter::Trace,
-            "debug" => log::LevelFilter::Debug,
-            "info" => log::LevelFilter::Info,
-            "warn" => log::LevelFilter::Warn,
-            "error" => log::LevelFilter::Error,
-            _ => log::LevelFilter::Info,
-        };
-        let _ = SimpleLogger::new()
-            .with_level(level)
-            .with_utc_timestamps()
-            .init();
-        None
+    #[cfg(feature = "otlp")]
+    let _otlp_guard = {
+        let config = turbomcp_telemetry::OtlpConfig::new("turboedit");
+        let guard = turbomcp_telemetry::init_otlp_providers(config)
+            .map_err(|e| anyhow::anyhow!("OTLP init: {e}"))?;
+        tracing_subscriber::registry()
+            .with(env_filter(log_level))
+            .with(fmt::layer().with_writer(std::io::stderr))
+            .with(guard.tracing_layer())
+            .try_init()
+            .map_err(|e| anyhow::anyhow!("tracing init: {e}"))?;
+        guard
     };
 
-    log::info!("TurboEdit MCP Server v{}", env!("CARGO_PKG_VERSION"));
-    log::info!("Transport: {}", args.transport);
-    log::info!("Working directory: {:?}", working_dir);
+    #[cfg(not(feature = "otlp"))]
+    init_tracing(log_level);
 
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        transport = %args.transport,
+        working_dir = %working_dir.display(),
+        "starting TurboEdit MCP server"
+    );
+
+    // OTLP installs its own meter provider. Without OTLP, keep a local
+    // provider alive for the duration of the server so custom instruments
+    // have a valid destination.
+    #[cfg(not(feature = "otlp"))]
     let _meter_provider: Option<SdkMeterProvider> = if args.enable_metrics {
-        log::info!("Initializing OpenTelemetry metrics");
+        tracing::info!("initializing OpenTelemetry metrics");
         let provider = SdkMeterProvider::default();
         global::set_meter_provider(provider.clone());
         let meter = global::meter("turboedit");
@@ -64,70 +59,103 @@ pub async fn run(
         None
     };
 
+    #[cfg(feature = "otlp")]
+    if args.enable_metrics {
+        let meter = global::meter("turboedit");
+        turboedit_tools::init_metrics(&meter);
+    }
+
     let server = TurboEditServer::with_policy(&working_dir, policy);
 
     match args.transport.as_str() {
-        "stdio" => {
-            server
-                .run_stdio()
-                .await
-                .map_err(|e| anyhow::anyhow!("stdio: {}", e))?;
-        }
+        "stdio" => server
+            .run_stdio()
+            .await
+            .map_err(|e| anyhow::anyhow!("stdio: {e}"))?,
         #[cfg(feature = "http")]
         "http" => {
-            let addr = format!("{}:{}", args.bind, args.port);
-            log::info!("Running HTTP server on {}", addr);
+            use turbomcp::http::{Http, HttpConfig};
+
+            let addr = parse_addr(&args.bind, args.port)?;
+            tracing::info!(%addr, "serving MCP over HTTP");
             server
-                .run_http(&addr)
+                .into_server()
+                .serve(Http::bind(addr).with_config(HttpConfig::new()))
                 .await
-                .map_err(|e| anyhow::anyhow!("http: {}", e))?;
+                .map_err(|e| anyhow::anyhow!("http: {e}"))?;
         }
         #[cfg(feature = "websocket")]
         "websocket" => {
-            let addr = format!("{}:{}", args.bind, args.port);
-            log::info!("Running WebSocket server on {}", addr);
+            use turbomcp::http::{Http, HttpConfig, WebSocketConfig};
+
+            let addr = parse_addr(&args.bind, args.port)?;
+            tracing::info!(%addr, path = "/ws", "serving MCP over WebSocket");
+            let config = HttpConfig::new().with_websocket(WebSocketConfig::new("/ws"));
             server
-                .run_websocket(&addr)
+                .into_server()
+                .serve(Http::bind(addr).with_config(config))
                 .await
-                .map_err(|e| anyhow::anyhow!("websocket: {}", e))?;
-        }
-        #[cfg(feature = "tcp")]
-        "tcp" => {
-            let addr = format!("{}:{}", args.bind, args.port);
-            log::info!("Running TCP server on {}", addr);
-            server
-                .run_tcp(&addr)
-                .await
-                .map_err(|e| anyhow::anyhow!("tcp: {}", e))?;
-        }
-        #[cfg(feature = "unix")]
-        "unix" => {
-            let socket = args
-                .socket
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("--socket PATH required for unix transport"))?;
-            log::info!("Running Unix socket server on {:?}", socket);
-            let path_str = socket.to_string_lossy().into_owned();
-            server
-                .run_unix(&path_str)
-                .await
-                .map_err(|e| anyhow::anyhow!("unix: {}", e))?;
+                .map_err(|e| anyhow::anyhow!("websocket: {e}"))?;
         }
         other => {
+            let mut valid = vec!["stdio"];
+            if cfg!(feature = "http") {
+                valid.push("http");
+            }
+            if cfg!(feature = "websocket") {
+                valid.push("websocket");
+            }
             return Err(anyhow::anyhow!(
-                "Unknown transport `{}`. Valid: stdio{}{}{}{}",
-                other,
-                if cfg!(feature = "http") { ", http" } else { "" },
-                if cfg!(feature = "websocket") {
-                    ", websocket"
-                } else {
-                    ""
-                },
-                if cfg!(feature = "tcp") { ", tcp" } else { "" },
-                if cfg!(feature = "unix") { ", unix" } else { "" },
+                "unknown transport `{other}`; valid transports: {}",
+                valid.join(", ")
             ));
         }
     }
 
     Ok(())
+}
+
+fn parse_addr(bind: &str, port: u16) -> anyhow::Result<std::net::SocketAddr> {
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+
+    let unbracketed = bind
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(bind);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+
+    (unbracketed, port)
+        .to_socket_addrs()
+        .map_err(|e| anyhow::anyhow!("invalid bind address `{bind}:{port}`: {e}"))?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("bind address `{bind}:{port}` resolved to no addresses"))
+}
+
+#[cfg(not(feature = "otlp"))]
+fn init_tracing(log_level: &str) {
+    let _ = tracing_subscriber::registry()
+        .with(env_filter(log_level))
+        .with(fmt::layer().with_writer(std::io::stderr))
+        .try_init();
+}
+
+fn env_filter(log_level: &str) -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::try_new(log_level).unwrap_or_else(|_| EnvFilter::new("warn"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_addr;
+
+    #[test]
+    fn parses_ipv4_ipv6_and_hostname_binds() {
+        assert_eq!(parse_addr("127.0.0.1", 3000).unwrap().port(), 3000);
+        assert!(parse_addr("::1", 3000).unwrap().is_ipv6());
+        assert!(parse_addr("[::1]", 3000).unwrap().is_ipv6());
+        assert!(parse_addr("localhost", 3000).is_ok());
+    }
 }

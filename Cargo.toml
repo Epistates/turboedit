@@ -7,13 +7,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"  # Edition 2024 released Feb 2025 - DO NOT CHANGE
-rust-version = "1.90.0"  # Current installed version - DO NOT CHANGE
+rust-version = "1.95"
 authors = ["Nick Paterno <nick@epistates.com>"]
 license = "MIT"
 repository = "https://github.com/epistates/turboedit"
-homepage = "https://github.com/epistates/turboedit"
 readme = "README.md"
 keywords = ["mcp", "editing", "llm", "search-replace", "file"]
 categories = ["command-line-utilities", "text-processing", "development-tools"]
@@ -24,24 +23,21 @@ publish = true
 # Workspace crates
 turboedit-core = { path = "crates/turboedit-core" }
 turboedit-tools = { path = "crates/turboedit-tools" }
-turboedit-server = { path = "crates/turboedit-server" }
 
-# TurboMCP 3.x - SOTA
-turbomcp = { path = "../turbomcp/crates/turbomcp", features = ["full"] }
-turbomcp-protocol = { path = "../turbomcp/crates/turbomcp-protocol", features = ["simd"] }
-turbomcp-server = { path = "../turbomcp/crates/turbomcp-server", features = ["http", "websocket"] }
+# TurboMCP 4.x - server, transports, schema validation, SIMD codec, telemetry
+turbomcp = { path = "../turbomcp/crates/turbomcp", features = ["http", "websocket", "simd", "telemetry"] }
 turbomcp-telemetry = { path = "../turbomcp/crates/turbomcp-telemetry" }
 
 # Async runtime
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 
 # Serialization
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 # Error handling
-anyhow = "1"
-thiserror = "2"
+anyhow = "1.0.105"
+thiserror = "2.0.21"
 
 # Hashing
 sha2 = "0.11"
@@ -50,42 +46,32 @@ sha2 = "0.11"
 unicode-normalization = "0.1"
 
 # Text representation (rope data structure)
-ropey = "1"
+ropey = "1.6"
 
 # SIMD-accelerated string search
-stringzilla = "4"
-
-# Diff generation (keeping for previews)
-similar = "3"
-
-# Google's diff-match-patch algorithm for patching
-dissimilar = "1"
+stringzilla = "5"
 
 # 3-way merge and conflict resolution
-reconcile-text = "0.8"
+reconcile-text = "0.15"
 
 # Fuzzy string matching (Levenshtein, Jaro-Winkler)
 strsim = "0.11"
 
 # Proper unified diff parsing and patching
-diffy = "0.4"
+diffy = "0.5"
 
 # Persistent snapshot storage
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Persistent data structures for efficient snapshots
 imbl = "7"
 
-# Git object model (NOT full git - just hashing and object storage)
-gix-object = "0.58"
-gix-hash = "0.23"
-
 # JSON manipulation (serde_json already included, adding json-patch for operations)
-serde_json_path = "0.7"  # JSONPath queries (using latest to avoid version conflicts)
-json-patch = "4"          # RFC 6902 JSON Patch
+serde_json_path = "0.7"  # JSONPath queries
+json-patch = "5"          # RFC 6902 JSON Patch / RFC 7396 merge patch
 
 # File system utilities
-walkdir = "2"             # Directory traversal
+walkdir = "3"             # Directory traversal
 globset = "0.4"           # Glob pattern matching
 ignore = "0.4"            # .gitignore respect
 
@@ -93,10 +79,10 @@ ignore = "0.4"            # .gitignore respect
 regex = "1"
 
 # Date/time for timestamps
-chrono = { version = "0.4", features = ["serde"] }
+jiff = "1"
 
 # Git integration
-gix = { version = "0.81", features = ["status", "dirwalk"] }
+gix = { version = "0.91", features = ["status", "dirwalk"] }
 
 # Hashing for duplicate detection
 blake3 = "1"              # Fast, cryptographic hashing
@@ -106,18 +92,13 @@ governor = "0.10"          # Rate limiting
 dashmap = "6"             # Concurrent hash map
 
 # OpenTelemetry for observability
-opentelemetry = "0.31"
-opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
-opentelemetry-otlp = { version = "0.31", features = ["tonic", "metrics", "logs"] }
-tracing-opentelemetry = "0.32.1"
+opentelemetry = "0.33"
+opentelemetry_sdk = "0.33"
 
 # Unique IDs
-ulid = "1"                # Sortable unique IDs for request tracking
+ulid = "3"                # Sortable unique IDs for request tracking
 
 # Async utilities
-async-trait = "0.1"
-futures = "0.3"
-
 # Logging
 log = "0.4"
 tracing = "0.1"
@@ -128,14 +109,14 @@ clap = { version = "4", features = ["derive", "env"] }
 simple_logger = "5"
 
 # Semantic search with tree-sitter
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 streaming-iterator = "0.1"
 tree-sitter-rust = "0.24"
 tree-sitter-python = "0.25"
 tree-sitter-javascript = "0.25"
 tree-sitter-typescript = "0.23"
 tree-sitter-go = "0.25"
-tree-sitter-c-sharp = "0.23"
+tree-sitter-c-sharp = "0.24"
 tree-sitter-cpp = "0.23"
 tree-sitter-java = "0.23"
 

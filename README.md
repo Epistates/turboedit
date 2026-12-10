@@ -1,125 +1,172 @@
 # TurboEdit
 
-**LLM-optimized file editing MCP server with SEARCH/REPLACE blocks**
+**LLM-optimized file editing and workspace operations over MCP.**
 
-TurboEdit is a high-performance file editing MCP (Model Context Protocol) server that provides intelligent file operations optimized for Large Language Models. It is built using **best-in-class Rust libraries** to ensure world-class performance, reliability, and security.
+TurboEdit is a Rust Model Context Protocol (MCP) server for precise,
+auditable filesystem edits. Its primary editing interface uses
+SEARCH/REPLACE blocks instead of whole-file rewrites, with byte-accurate
+matching, ambiguity detection, dry-run previews, and persistent snapshots.
 
-## Key Features
+## Highlights
 
-### 1. **LLM-Optimized SEARCH/REPLACE Editing**
-
-Instead of rewriting entire files, LLMs use precise SEARCH/REPLACE blocks with git merge conflict syntax. This reduces token usage, prevents "LLM laziness", and ensures structural integrity.
-
-
-- **Ambiguity Detection**: Fails on multiple matches, requiring unique search text.
-- **SIMD-Accelerated**: Ultra-fast string search using `stringzilla`.
-- **Fuzzy Resiliency**: Indentation-preserving and whitespace-insensitive matching.
-
-### 2. **Semantic Code Analysis** (NEW in v0.3.0)
-
-- **Tree-sitter integration** for AST-aware code analysis.
-- Identify functions, classes, structs, and methods with precision.
-- Support for **Rust, Python, JS/TS, Go, C#, C++, and Java**.
-- Returns 1-based line ranges for easy navigation and targeted edits.
-
-### 3. **Native Git Integration** (Modernized in v0.3.0)
-
-- Powered by **`gix` (gitoxide)** for SOTA performance.
-- Instant `git_status` reporting without shelling out.
-- High-performance, `.gitignore`-aware directory walking.
-
-### 4. **Persistent Snapshots & Rollback**
-
-- Persistent history tracking using **SQLite (WAL mode)**.
-- Create file or workspace-wide snapshots before risky operations.
-- Instant rollback to any previous state by hash.
-
-### 5. **StandardResponse Pattern**
-
-Consistent, LLM-friendly JSON response envelope with performance timing and suggested `next_steps`.
-
----
-
-## Usage
-
-### As MCP Server (STDIO) - Recommended for IDEs
-
-```bash
-turboedit --transport stdio --working-dir /path/to/project
-```
-
-### As Network Server (SOTA v3)
-
-TurboEdit v0.3.0 uses **TurboMCP v3.0.7**, enabling high-performance network transports:
-
-```bash
-# HTTP server
-turboedit --transport http --port 3000 --working-dir /path/to/project
-
-# WebSocket server
-turboedit --transport websocket --port 3000
-```
-
----
-
-## MCP Tools (v0.3.0)
-
-All tools are prefixed with `turboedit__` for consistent discovery.
-
-### `turboedit__semantic_search(path)`
-Analyze code structure using tree-sitter. Returns a structured list of symbols with line ranges.
-
-### `turboedit__edit_file(path, edits, [expected_hash], [dry_run])`
-Apply SEARCH/REPLACE blocks. Supports fuzzy matching and conflict detection.
-
-### `turboedit__git_status()`
-Get current repository status (branch, modified, staged, untracked) using the `gix` engine.
-
-### `turboedit__read_file(path)`
-Read complete contents with BLAKE3 hash for conflict detection.
-
-### `turboedit__list_files_recursive(pattern, options)`
-Optimized recursive file listing with glob support and `.gitignore` respect.
-
-### `turboedit__json_merge(path, updates)`
-Merge JSON objects or arrays with type-safe validation.
-
-### Other Core Tools:
-- `write_file`, `delete_file`, `move_file`, `copy_file`
-- `list_directory`, `create_directory`, `tree`
-- `snapshot`, `rollback`, `list_snapshots`
-- `json_get`, `json_set`, `find_in_files`, `diff_files`
-
----
-
-## Architecture
-
-- **ropey**: Efficient text representation (used by Helix editor).
-- **stringzilla**: SIMD-accelerated string operations.
-- **tree-sitter**: Incremental parsing for semantic analysis.
-- **gix**: Native Rust git implementation.
-- **TurboMCP v3**: SOTA MCP protocol stack.
-- **rusqlite**: ACID-compliant snapshot storage.
-
----
+- **Targeted edits**: Exact, indentation-normalized, whitespace-normalized,
+  and fuzzy matching with typed ambiguity errors.
+- **Safe-by-default paths**: Workspace confinement with canonicalization,
+  including symlink-chain and broken-symlink checks. Delete and rename operate
+  on the directory entry, not the target of a symlink.
+- **Optimistic concurrency**: SHA-256 content hashes (Unicode NFC normalized)
+  detect stale reads before edits.
+- **Snapshots**: Transactional file and workspace snapshots in SQLite with
+  WAL mode. Workspace snapshots require persistent storage; the explicitly
+  reported in-memory fallback makes `health_check` degraded.
+- **Semantic navigation**: Tree-sitter symbol extraction for Rust, Python,
+  JavaScript, TypeScript, Go, C#, C++, and Java.
+- **Workspace tooling**: SIMD search, glob-aware traversal, JSON operations,
+  typed git tools, policy-gated process execution, and MCP elicitation.
+- **Three transports**: stdio, HTTP, and HTTP with a WebSocket endpoint.
 
 ## Installation
 
-```bash
-# Clone repository
-git clone https://github.com/epistates/turboedit.git
-cd turboedit
+TurboEdit 0.4.0 uses TurboMCP 4. This workspace currently references a
+sibling TurboMCP checkout at `../turbomcp`; clone both repositories side by
+side before building from source.
 
-# Build & Install
+```bash
+git clone https://github.com/epistates/turboedit.git
+git clone https://github.com/epistates/turbomcp.git
+cd turboedit
 cargo build --release
 cargo install --path crates/turboedit-server
 ```
 
-## Security
+The server binary is named `turboedit`.
 
-- **Path Traversal Protection**: All operations are strictly scoped to the working directory.
-- **Hash Verification**: Protects against concurrent modifications and lost updates.
-- **Native Implementation**: No shell execution; all operations use pure-Rust libraries.
+## Running The MCP Server
+
+```bash
+# stdio (recommended for IDE/desktop MCP clients)
+turboedit serve --transport stdio --working-dir /path/to/project
+
+# HTTP
+turboedit serve --transport http --bind 127.0.0.1 --port 3000 \
+  --working-dir /path/to/project
+
+# HTTP with WebSocket endpoint at /ws
+turboedit serve --transport websocket --bind 127.0.0.1 --port 3000 \
+  --working-dir /path/to/project
+```
+
+Running `turboedit` without a subcommand starts the stdio server. Logs are
+written to stderr so stdio protocol output stays clean.
+
+### Direct CLI
+
+The same tool layer is available for shell use. Direct CLI output is JSON by
+default; use `--format pretty` or `--format plain` for interactive use.
+
+```bash
+turboedit --working-dir /path/to/project read src/main.rs
+turboedit --working-dir /path/to/project edit src/main.rs \
+  --edits-file change.blocks --dry-run
+turboedit --working-dir /path/to/project list-tools --format pretty
+```
+
+`list-tools` is generated from the registered MCP server catalog and includes
+all 61 tools and their input/output schemas. It is side-effect-free and does
+not create a `.turboedit` directory.
+
+## MCP Tools
+
+Every MCP tool is prefixed with `turboedit__`.
+
+### Editing And Files
+
+`read_file`, `write_file`, `edit_file`, `delete_file`, `move_file`,
+`copy_file`, `read_lines`, `head`, `tail`, `read_range`, `list_directory`,
+`create_directory`, `tree`, `file_stats`, `exists`, `is_file`, `is_directory`,
+`get_working_directory`, `list_files_recursive`, `find_in_file`,
+`find_in_files`, `find_and_replace`, `diff_files`, `semantic_search`,
+`create_patch`, `apply_patch`, `merge_file`, `batch_read`, `batch_edit`,
+`bulk_move`, `bulk_delete`, `find_large_files`, `find_duplicates`.
+
+### Snapshots
+
+`snapshot`, `rollback`, `list_snapshots`, `clear_history`,
+`create_workspace_snapshot`, `restore_workspace_snapshot`,
+`list_workspace_snapshots`, `diff_versions`.
+
+### JSON
+
+- `json_get`: query with JSONPath.
+- `json_set`: mutate a dot/bracket path such as `$.server.port` or
+  `$.items[0].name`; writes canonical pretty JSON.
+- `json_merge`: apply an RFC 7396 JSON Merge Patch. Objects merge
+  recursively, arrays are replaced, and `null` removes a key.
+
+### Git
+
+`git_status`, `git_diff`, `git_log`, `git_show`, `git_branch_list`,
+`git_blame`, `git_add`, `git_commit`, `git_checkout`, `git_reset`,
+`git_branch_create`, `git_branch_delete`, `git_stash`.
+
+Read-only git tools do not prompt. Git write operations route through the
+permission policy.
+
+### Process And Diagnostics
+
+`exec`, `which`, `env_info`, `health_check`.
+
+`exec` is policy-gated and supports timeouts, output limits, working
+directory, environment, and stdin. `health_check` reports configuration,
+snapshot storage, metrics, policy, and a `healthy` or `degraded` status.
+
+## Editing Model
+
+An edit request contains one or more blocks:
+
+```text
+    <<<<<<< SEARCH
+    old text
+    =======
+    new text
+    >>>>>>> REPLACE
+```
+
+Matching is byte-accurate, including CRLF files and Unicode content. If a
+fallback strategy finds multiple equally valid locations, the edit fails
+instead of choosing one silently. Replacements preserve the file's dominant
+line-ending style.
+
+`dry_run` returns a unified diff without writing. `expected_hash` adds an
+optimistic concurrency check. Non-dry-run edits are applied once and the
+validated result is what gets written.
+
+`merge_file` uses `reconcile-text` line reconciliation to preserve both
+sides' edits. It is conflict-free text reconciliation, not semantic conflict
+detection: `conflicts` remains `0` for API compatibility, so review and tests
+are still required for incompatible concurrent changes.
+
+## Security And Reliability
+
+- All file tools are confined to the configured working directory.
+- Existing paths and nearest existing ancestors are canonicalized to reject
+  symlink escapes and unsafe broken-symlink writes. Delete and rename do not
+  follow a final symlink, so removing a link never removes its target.
+- File reads/edits enforce the configured maximum file size; edits also have
+  a timeout that bounds the caller's wait for CPU-intensive matching.
+- Destructive process and git operations use the permission policy. Risky
+  operations can request approval through MCP elicitation.
+- The policy is not a sandbox: allowlisted interpreters and build tools can
+  execute code, so restrict the allowlist for untrusted clients.
+- Workspace snapshots are written in a SQLite transaction; rollback behavior
+  is covered by integration tests.
+- The direct CLI and MCP server share the same `turboedit-tools` dispatch
+  layer.
+
+## Architecture
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the component and dependency
+overview.
 
 ## License
 

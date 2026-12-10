@@ -6,33 +6,27 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "File operation tools with security and hash-based conflict detection"
 keywords.workspace = true
 categories.workspace = true
+description.workspace = true
+readme.workspace = true
+publish.workspace = true
 
 [dependencies]
 turboedit-core.workspace = true
 turbomcp.workspace = true
-turbomcp-protocol.workspace = true
-turbomcp-types = { path = "../../../turbomcp/crates/turbomcp-types" }
 tokio = { workspace = true, features = ["full", "io-util"] }
-anyhow.workspace = true
-thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-log.workspace = true
 tracing.workspace = true
 stringzilla.workspace = true
-similar.workspace = true
-dissimilar.workspace = true
-reconcile-text.workspace = true
 serde_json_path.workspace = true
 json-patch.workspace = true
 walkdir.workspace = true
 globset.workspace = true
 ignore.workspace = true
 regex.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 gix.workspace = true
 blake3.workspace = true
 # Persistent snapshot storage
@@ -44,14 +38,8 @@ governor.workspace = true
 dashmap.workspace = true
 # Request tracking
 ulid.workspace = true
-# Async utilities
-async-trait.workspace = true
-futures.workspace = true
-
 # OpenTelemetry for metrics and tracing
 opentelemetry.workspace = true
-opentelemetry_sdk.workspace = true
-tracing-opentelemetry.workspace = true
 
 # Semantic search with tree-sitter
 tree-sitter.workspace = true

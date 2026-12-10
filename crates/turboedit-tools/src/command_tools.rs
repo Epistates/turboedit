@@ -2,8 +2,8 @@
 //!
 //! All command spawning routes through [`crate::policy::PolicyEngine`] so an
 //! LLM-driven server cannot run arbitrary processes without operator
-//! approval. The default policy allows common dev toolchains (cargo, pnpm,
-//! python, go, …) and elicits user permission for everything else.
+//! approval. The default policy allows common local build and inspection
+//! tools, and elicits user permission for everything else.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,14 +15,17 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
-use turbomcp::prelude::RequestContext;
+use turbomcp::prelude::CallToolContext;
 
-use crate::policy::{Action, PermissionDecision, PolicyEngine};
+use crate::policy::{Action, McpProtocolError, PermissionDecision, PolicyEngine};
 use turboedit_core::{Error, Result};
 
 /// Maximum bytes captured from stdout/stderr per stream.
 /// Larger output is truncated and a `truncated: true` flag is reported.
 pub const DEFAULT_OUTPUT_CAP_BYTES: usize = 1024 * 1024; // 1 MiB
+
+/// Hard upper bound for captured stdout/stderr per stream.
+pub const MAX_OUTPUT_CAP_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 
 /// Default exec timeout if the caller doesn't specify one.
 pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 300;
@@ -127,11 +130,7 @@ impl CommandTools {
             }
         };
         let canonical = candidate.canonicalize().map_err(|e| {
-            Error::Other(format!(
-                "Cannot use cwd `{}`: {}",
-                candidate.display(),
-                e
-            ))
+            Error::Other(format!("Cannot use cwd `{}`: {}", candidate.display(), e))
         })?;
         let root = self
             .working_dir
@@ -148,7 +147,7 @@ impl CommandTools {
     /// absent (CLI / test), the policy decides from static rules only.
     pub async fn exec(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         command: String,
         args: Vec<String>,
         opts: ExecOptions,
@@ -162,9 +161,12 @@ impl CommandTools {
             cwd: Some(resolved_cwd.display().to_string()),
         };
         match self.policy.check(ctx, &action).await {
-            PermissionDecision::Allow => {}
-            PermissionDecision::Deny(reason) => {
+            Ok(PermissionDecision::Allow) => {}
+            Ok(PermissionDecision::Deny(reason)) => {
                 return Err(Error::Other(format!("Permission denied: {}", reason)));
+            }
+            Err(e) => {
+                return Err(Error::External(Box::new(McpProtocolError(e))));
             }
         }
 
@@ -172,7 +174,10 @@ impl CommandTools {
             .timeout_secs
             .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
             .min(MAX_EXEC_TIMEOUT_SECS);
-        let cap = opts.output_cap_bytes.unwrap_or(DEFAULT_OUTPUT_CAP_BYTES);
+        let cap = opts
+            .output_cap_bytes
+            .unwrap_or(DEFAULT_OUTPUT_CAP_BYTES)
+            .min(MAX_OUTPUT_CAP_BYTES);
 
         let mut cmd = Command::new(&command);
         cmd.args(&args)
@@ -208,21 +213,26 @@ impl CommandTools {
         let stderr_task = tokio::spawn(async move { read_capped(stderr_handle, cap).await });
 
         let wait_fut = child.wait();
-        let (status_res, timed_out) = match timeout(Duration::from_secs(timeout_secs), wait_fut)
-            .await
-        {
-            Ok(Ok(status)) => (Some(status), false),
-            Ok(Err(e)) => {
-                return Err(Error::Other(format!(
-                    "Failed to wait on `{}`: {}",
-                    command, e
-                )));
-            }
-            Err(_) => (None, true),
-        };
+        let (status_res, timed_out) =
+            match timeout(Duration::from_secs(timeout_secs), wait_fut).await {
+                Ok(Ok(status)) => (Some(status), false),
+                Ok(Err(e)) => {
+                    return Err(Error::Other(format!(
+                        "Failed to wait on `{}`: {}",
+                        command, e
+                    )));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    (None, true)
+                }
+            };
 
-        let (stdout, stdout_truncated) = stdout_task.await.unwrap_or_else(|_| (String::new(), false));
-        let (stderr, stderr_truncated) = stderr_task.await.unwrap_or_else(|_| (String::new(), false));
+        let (stdout, stdout_truncated) =
+            stdout_task.await.unwrap_or_else(|_| (String::new(), false));
+        let (stderr, stderr_truncated) =
+            stderr_task.await.unwrap_or_else(|_| (String::new(), false));
 
         let (exit_code, signal) = match status_res {
             Some(s) => {
@@ -273,8 +283,12 @@ impl CommandTools {
             family: std::env::consts::FAMILY.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             shell: std::env::var("SHELL").ok(),
-            home: std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok()),
-            user: std::env::var("USER").ok().or_else(|| std::env::var("USERNAME").ok()),
+            home: std::env::var("HOME")
+                .ok()
+                .or_else(|| std::env::var("USERPROFILE").ok()),
+            user: std::env::var("USER")
+                .ok()
+                .or_else(|| std::env::var("USERNAME").ok()),
             working_dir: self.working_dir.display().to_string(),
             path_entries: std::env::var_os("PATH")
                 .map(|p| {
@@ -442,8 +456,10 @@ mod tests {
     use crate::policy::{DefaultPolicy, PolicyConfig, PolicyEngine};
 
     fn tools(temp: &Path) -> CommandTools {
-        let mut cfg = PolicyConfig::default();
-        cfg.default = DefaultPolicy::Allow; // tests don't have a session
+        let cfg = PolicyConfig {
+            default: DefaultPolicy::Allow, // tests don't have a session
+            ..Default::default()
+        };
         CommandTools::new(temp, Arc::new(PolicyEngine::new(cfg)))
     }
 
@@ -469,8 +485,10 @@ mod tests {
     #[tokio::test]
     async fn exec_denied_command_blocked() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = PolicyConfig::default();
-        cfg.default = DefaultPolicy::Deny; // no fallback to elicit
+        let cfg = PolicyConfig {
+            default: DefaultPolicy::Deny, // no fallback to elicit
+            ..Default::default()
+        };
         let t = CommandTools::new(dir.path(), Arc::new(PolicyEngine::new(cfg)));
         let err = t
             .exec(None, "rm".into(), vec![], ExecOptions::default())
@@ -486,6 +504,7 @@ mod tests {
         if cfg!(windows) {
             return; // skip — `sleep` not portable
         }
+        let start = Instant::now();
         let r = t
             .exec(
                 None,
@@ -500,6 +519,10 @@ mod tests {
             .unwrap();
         assert!(r.timed_out);
         assert!(r.exit_code.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timed-out child was not killed promptly"
+        );
     }
 
     #[tokio::test]

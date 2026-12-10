@@ -13,13 +13,13 @@ use crate::file_tools::{
 use crate::git_tools::{
     GitCommitOptions, GitDiffOptions, GitResetOptions, GitStashOptions, GitTools,
 };
-use crate::policy::{PolicyConfig, PolicyEngine};
+use crate::policy::{Action, McpProtocolError, PermissionDecision, PolicyConfig, PolicyEngine};
 use crate::response::StandardResponse;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use turboedit_core::{Error, compute_hash};
-use turbomcp::prelude::RequestContext;
+use turbomcp::prelude::CallToolContext;
 
 /// Protocol result type for MCP compatibility
 pub type ProtocolResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -33,7 +33,10 @@ fn wrap_response<T: serde::Serialize>(
 
 /// Helper to convert Error to protocol error
 fn protocol_err(e: Error) -> Box<dyn std::error::Error + Send + Sync> {
-    Box::new(e)
+    match e {
+        Error::External(inner) => inner,
+        other => Box::new(other),
+    }
 }
 
 /// MCP tools wrapper that provides protocol-compatible output
@@ -742,11 +745,36 @@ impl McpTools {
     /// Bulk move files
     pub async fn bulk_move(
         &self,
+        ctx: Option<&CallToolContext>,
         pattern: String,
         destination: String,
         options: Option<BulkOperationOptions>,
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
+        let opts = options.clone().unwrap_or_default();
+        if !opts.dry_run {
+            let count = self
+                .tools
+                .list_files_recursive(Some(pattern.clone()), None)
+                .await
+                .map_err(protocol_err)?
+                .len();
+            let action = Action::BulkMove {
+                pattern: pattern.clone(),
+                destination: destination.clone(),
+                count,
+            };
+            match self.policy.check(ctx, &action).await {
+                Ok(PermissionDecision::Allow) => {}
+                Ok(PermissionDecision::Deny(reason)) => {
+                    return Err(protocol_err(Error::Other(format!(
+                        "Permission denied for bulk_move: {}",
+                        reason
+                    ))));
+                }
+                Err(e) => return Err(Box::new(McpProtocolError(e))),
+            }
+        }
         match self.tools.bulk_move(pattern, destination, options).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "bulk_move",
@@ -760,10 +788,34 @@ impl McpTools {
     /// Bulk delete files
     pub async fn bulk_delete(
         &self,
+        ctx: Option<&CallToolContext>,
         pattern: String,
         options: Option<BulkOperationOptions>,
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
+        let opts = options.clone().unwrap_or_default();
+        if !opts.dry_run {
+            let count = self
+                .tools
+                .list_files_recursive(Some(pattern.clone()), None)
+                .await
+                .map_err(protocol_err)?
+                .len();
+            let action = Action::BulkDelete {
+                pattern: pattern.clone(),
+                count,
+            };
+            match self.policy.check(ctx, &action).await {
+                Ok(PermissionDecision::Allow) => {}
+                Ok(PermissionDecision::Deny(reason)) => {
+                    return Err(protocol_err(Error::Other(format!(
+                        "Permission denied for bulk_delete: {}",
+                        reason
+                    ))));
+                }
+                Err(e) => return Err(Box::new(McpProtocolError(e))),
+            }
+        }
         match self.tools.bulk_delete(pattern, options).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "bulk_delete",
@@ -840,7 +892,12 @@ impl McpTools {
     pub async fn health_check(&self) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         let config = self.tools.config();
-        let snapshot_status = match self.tools.snapshot_store_status() {
+        let snapshot_store = self.tools.snapshot_store_status();
+        let persistent_snapshots = matches!(
+            &snapshot_store,
+            crate::file_tools::SnapshotStoreStatus::Persistent(_)
+        );
+        let snapshot_status = match snapshot_store {
             crate::file_tools::SnapshotStoreStatus::Persistent(path) => {
                 serde_json::json!({"type": "persistent", "path": path.display().to_string()})
             }
@@ -862,11 +919,32 @@ impl McpTools {
                 serde_json::to_value(crate::metrics::MetricsSummary::unavailable())
                     .unwrap_or_default()
             });
+        let metrics_enabled = crate::metrics::get_metrics().is_some();
+        let mut capabilities = vec![
+            "file_operations",
+            "search_simd",
+            "edit_fuzzy_matching",
+            "3way_merge",
+            "git_integration",
+            "json_operations",
+            "bulk_operations",
+            "rate_limiting",
+            "command_execution",
+            "permission_policy",
+            "elicitation_prompts",
+        ];
+        if persistent_snapshots {
+            capabilities.push("persistent_snapshots");
+            capabilities.push("workspace_snapshots");
+        }
+        if metrics_enabled {
+            capabilities.push("opentelemetry_metrics");
+        }
 
         wrap_response(StandardResponse::success(
             "health_check",
             serde_json::json!({
-                "status": "healthy",
+                "status": if persistent_snapshots { "healthy" } else { "degraded" },
                 "version": env!("CARGO_PKG_VERSION"),
                 "working_directory": self.tools.working_dir_string(),
                 "snapshot_store": snapshot_status,
@@ -877,25 +955,9 @@ impl McpTools {
                     "max_depth": config.max_depth,
                     "rate_limit_per_second": config.rate_limit_per_second,
                     "sqlite_wal_mode": config.sqlite_wal_mode,
-                    "request_timeout_secs": config.request_timeout_secs
+                    "edit_timeout_ms": config.edit_timeout_ms
                 },
-                "capabilities": [
-                    "file_operations",
-                    "search_simd",
-                    "edit_fuzzy_matching",
-                    "persistent_snapshots",
-                    "workspace_snapshots",
-                    "3way_merge",
-                    "git_integration",
-                    "json_operations",
-                    "bulk_operations",
-                    "rate_limiting",
-                    "idempotent_operations",
-                    "opentelemetry_metrics",
-                    "command_execution",
-                    "permission_policy",
-                    "elicitation_prompts"
-                ],
+                "capabilities": capabilities,
                 "policy": serde_json::to_value(self.policy.snapshot()).unwrap_or_default()
             }),
             start,
@@ -909,7 +971,7 @@ impl McpTools {
     /// allow/deny lists decide.
     pub async fn exec(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         command: String,
         args: Vec<String>,
         opts: ExecOptions,
@@ -918,9 +980,8 @@ impl McpTools {
         match self.commands.exec(ctx, command, args, opts).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "exec",
-                serde_json::to_value(&result).map_err(|e| {
-                    Box::new(e) as Box<dyn std::error::Error + Send + Sync>
-                })?,
+                serde_json::to_value(&result)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -987,7 +1048,11 @@ impl McpTools {
         end_line: Option<usize>,
     ) -> ProtocolResult<serde_json::Value> {
         let started = Instant::now();
-        match self.tools.read_file_lines(&path, start_line, end_line).await {
+        match self
+            .tools
+            .read_file_lines(&path, start_line, end_line)
+            .await
+        {
             Ok(r) => wrap_response(StandardResponse::success(
                 "read_lines",
                 serde_json::json!({
@@ -1119,7 +1184,7 @@ impl McpTools {
 
     pub async fn git_add(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         paths: Vec<String>,
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
@@ -1136,7 +1201,7 @@ impl McpTools {
 
     pub async fn git_commit(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         opts: GitCommitOptions,
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
@@ -1153,7 +1218,7 @@ impl McpTools {
 
     pub async fn git_checkout(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         target: String,
         create: bool,
     ) -> ProtocolResult<serde_json::Value> {
@@ -1171,7 +1236,7 @@ impl McpTools {
 
     pub async fn git_reset(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         opts: GitResetOptions,
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
@@ -1188,7 +1253,7 @@ impl McpTools {
 
     pub async fn git_branch_create(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         name: String,
         start_point: Option<String>,
     ) -> ProtocolResult<serde_json::Value> {
@@ -1206,7 +1271,7 @@ impl McpTools {
 
     pub async fn git_branch_delete(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         name: String,
         force: bool,
     ) -> ProtocolResult<serde_json::Value> {
@@ -1224,7 +1289,7 @@ impl McpTools {
 
     pub async fn git_stash(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         opts: GitStashOptions,
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
@@ -1237,5 +1302,81 @@ impl McpTools {
             )),
             Err(e) => Err(protocol_err(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bulk_delete_requires_policy_for_real_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_tools = FileTools::new(dir.path());
+        file_tools
+            .write_file("delete.txt", "content")
+            .await
+            .unwrap();
+        let tools = McpTools::new(file_tools);
+
+        let err = tools
+            .bulk_delete(
+                None,
+                "*.txt".to_string(),
+                Some(BulkOperationOptions {
+                    dry_run: false,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Permission denied"));
+        assert!(dir.path().join("delete.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_dry_run_skips_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_tools = FileTools::new(dir.path());
+        file_tools
+            .write_file("delete.txt", "content")
+            .await
+            .unwrap();
+        let tools = McpTools::new(file_tools);
+
+        tools
+            .bulk_delete(
+                None,
+                "*.txt".to_string(),
+                Some(BulkOperationOptions {
+                    dry_run: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(dir.path().join("delete.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn health_reports_degraded_in_memory_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_directory = dir.path().join("file");
+        std::fs::write(&not_a_directory, "content").unwrap();
+        let tools = McpTools::new(FileTools::new(&not_a_directory));
+
+        let response = tools.health_check().await.unwrap();
+
+        assert_eq!(response["data"]["status"], "degraded");
+        assert_eq!(response["data"]["snapshot_store"]["type"], "in_memory");
+        assert!(
+            !response["data"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|capability| capability == "persistent_snapshots")
+        );
     }
 }

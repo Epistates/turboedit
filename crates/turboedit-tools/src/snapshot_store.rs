@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use tracing::debug;
 
 use turboedit_core::{Error, Result, SnapshotInfo, compute_hash};
@@ -154,13 +154,15 @@ impl SnapshotStore {
             .conn
             .lock()
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
-        let content: String = conn
+        let content = conn
             .query_row(
                 "SELECT content FROM snapshots WHERE file_path = ?1 AND hash = ?2",
                 params![file_path, hash],
                 |row| row.get(0),
             )
-            .map_err(|_| Error::SnapshotNotFound(hash.to_string()))?;
+            .optional()
+            .map_err(|e| Error::Other(format!("Failed to read snapshot: {}", e)))?
+            .ok_or_else(|| Error::SnapshotNotFound(hash.to_string()))?;
         Ok(content)
     }
 
@@ -216,23 +218,45 @@ impl SnapshotStore {
     ) -> Result<()> {
         let timestamp = Self::now_secs();
 
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
-        conn.execute(
-                "INSERT INTO workspace_snapshots (workspace_hash, message, timestamp, file_count) VALUES (?1, ?2, ?3, ?4)",
+        let transaction = conn
+            .transaction()
+            .map_err(|e| Error::Other(format!("Failed to begin workspace snapshot: {}", e)))?;
+
+        transaction
+            .execute(
+                "INSERT INTO workspace_snapshots (workspace_hash, message, timestamp, file_count)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(workspace_hash) DO UPDATE SET
+                    message = excluded.message,
+                    timestamp = excluded.timestamp,
+                    file_count = excluded.file_count",
                 params![workspace_hash, message, timestamp, file_hashes.len() as i64],
             )
             .map_err(|e| Error::Other(format!("Failed to save workspace snapshot: {}", e)))?;
 
+        transaction
+            .execute(
+                "DELETE FROM workspace_snapshot_files WHERE workspace_hash = ?1",
+                params![workspace_hash],
+            )
+            .map_err(|e| Error::Other(format!("Failed to replace workspace files: {}", e)))?;
+
         for (file_path, file_hash) in file_hashes {
-            conn.execute(
+            transaction
+                .execute(
                     "INSERT INTO workspace_snapshot_files (workspace_hash, file_path, file_hash) VALUES (?1, ?2, ?3)",
                     params![workspace_hash, file_path, file_hash],
                 )
                 .map_err(|e| Error::Other(format!("Failed to save workspace file: {}", e)))?;
         }
+
+        transaction
+            .commit()
+            .map_err(|e| Error::Other(format!("Failed to commit workspace snapshot: {}", e)))?;
         Ok(())
     }
 
@@ -370,7 +394,13 @@ impl SnapshotStore {
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         let deleted = conn
             .execute(
-                "DELETE FROM snapshots WHERE timestamp < ?1",
+                "DELETE FROM snapshots
+                 WHERE timestamp < ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM workspace_snapshot_files AS workspace
+                       WHERE workspace.file_path = snapshots.file_path
+                         AND workspace.file_hash = snapshots.hash
+                   )",
                 params![cutoff],
             )
             .map_err(|e| Error::Other(format!("Failed to purge old snapshots: {}", e)))?;
@@ -407,10 +437,17 @@ impl SnapshotStore {
         for file_path in file_paths {
             let deleted = conn
                 .execute(
-                    "DELETE FROM snapshots WHERE file_path = ?1 AND id NOT IN (
-                    SELECT id FROM snapshots WHERE file_path = ?1
-                    ORDER BY timestamp DESC LIMIT ?2
-                )",
+                    "DELETE FROM snapshots
+                     WHERE file_path = ?1
+                       AND id NOT IN (
+                           SELECT id FROM snapshots WHERE file_path = ?1
+                           ORDER BY timestamp DESC LIMIT ?2
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM workspace_snapshot_files AS workspace
+                           WHERE workspace.file_path = snapshots.file_path
+                             AND workspace.file_hash = snapshots.hash
+                       )",
                     params![file_path, max_per_file as i64],
                 )
                 .map_err(|e| Error::Other(format!("Failed to purge excess snapshots: {}", e)))?;
@@ -436,9 +473,15 @@ impl SnapshotStore {
 
         let deleted = conn
             .execute(
-                "DELETE FROM snapshots WHERE id NOT IN (
-                SELECT id FROM snapshots ORDER BY timestamp DESC LIMIT ?1
-            )",
+                "DELETE FROM snapshots
+                 WHERE id NOT IN (
+                     SELECT id FROM snapshots ORDER BY timestamp DESC LIMIT ?1
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM workspace_snapshot_files AS workspace
+                     WHERE workspace.file_path = snapshots.file_path
+                       AND workspace.file_hash = snapshots.hash
+                 )",
                 params![max_total as i64],
             )
             .map_err(|e| Error::Other(format!("Failed to purge excess total snapshots: {}", e)))?;
@@ -529,4 +572,57 @@ pub enum SnapshotStoreStatus {
     Persistent(PathBuf),
     InMemory(String),
     Disabled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_snapshot_is_atomic_on_failure() {
+        let store = SnapshotStore::in_memory().unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_bad_workspace_file
+                 BEFORE INSERT ON workspace_snapshot_files
+                 WHEN NEW.file_path = 'bad'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'bad file');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let result = store.save_workspace_snapshot(
+            "workspace-hash",
+            "test",
+            &[
+                ("good".into(), "hash-a".into()),
+                ("bad".into(), "hash-b".into()),
+            ],
+        );
+        assert!(result.is_err());
+        assert!(store.list_workspace_snapshots().unwrap().is_empty());
+        assert!(
+            store
+                .get_workspace_snapshot_files("workspace-hash")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn get_snapshot_preserves_database_errors() {
+        let store = SnapshotStore::in_memory().unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DROP TABLE snapshots", []).unwrap();
+        }
+
+        match store.get_snapshot("file.txt", "missing") {
+            Err(Error::Other(message)) => assert!(message.contains("Failed to read snapshot")),
+            other => panic!("expected database error, got {other:?}"),
+        }
+    }
 }

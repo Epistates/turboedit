@@ -19,9 +19,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::time::timeout;
-use turbomcp::prelude::RequestContext;
+use turbomcp::prelude::CallToolContext;
 
-use crate::policy::{Action, PermissionDecision, PolicyEngine};
+use crate::policy::{Action, McpProtocolError, PermissionDecision, PolicyEngine};
 use turboedit_core::{Error, Result};
 
 const GIT_TIMEOUT_SECS: u64 = 60;
@@ -186,10 +186,19 @@ impl GitTools {
         self.run_git(&refs).await
     }
 
+    fn reject_option_like(value: &str, label: &str) -> Result<()> {
+        if value.starts_with('-') {
+            return Err(Error::InvalidInput {
+                message: format!("{} must be a revision or path, not a git option", label),
+            });
+        }
+        Ok(())
+    }
+
     /// Gate a mutating subcommand through the policy engine.
     async fn check_write(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         operation: &str,
         args: &[String],
     ) -> Result<()> {
@@ -198,11 +207,12 @@ impl GitTools {
             args: args.to_vec(),
         };
         match self.policy.check(ctx, &action).await {
-            PermissionDecision::Allow => Ok(()),
-            PermissionDecision::Deny(reason) => Err(Error::Other(format!(
+            Ok(PermissionDecision::Allow) => Ok(()),
+            Ok(PermissionDecision::Deny(reason)) => Err(Error::Other(format!(
                 "Permission denied for `git {}`: {}",
                 operation, reason
             ))),
+            Err(e) => Err(Error::External(Box::new(McpProtocolError(e)))),
         }
     }
 
@@ -218,6 +228,7 @@ impl GitTools {
             args.push(format!("--unified={}", c));
         }
         if let Some(base) = opts.base {
+            Self::reject_option_like(&base, "base")?;
             args.push(base);
         }
         if !opts.paths.is_empty() {
@@ -228,7 +239,11 @@ impl GitTools {
     }
 
     /// `git log`. Read-only.
-    pub async fn log(&self, limit: Option<usize>, path: Option<String>) -> Result<Vec<GitLogEntry>> {
+    pub async fn log(
+        &self,
+        limit: Option<usize>,
+        path: Option<String>,
+    ) -> Result<Vec<GitLogEntry>> {
         let limit = limit.unwrap_or(20).min(500);
         let mut args: Vec<String> = vec![
             "log".into(),
@@ -267,6 +282,7 @@ impl GitTools {
 
     /// `git show REF`. Read-only.
     pub async fn show(&self, reference: String) -> Result<GitOutput> {
+        Self::reject_option_like(&reference, "reference")?;
         self.run_git_owned(vec!["show".into(), reference]).await
     }
 
@@ -314,7 +330,7 @@ impl GitTools {
     /// `git add`. Policy-gated.
     pub async fn add(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         paths: Vec<String>,
     ) -> Result<GitOutput> {
         if paths.is_empty() {
@@ -331,7 +347,7 @@ impl GitTools {
     /// `git commit`. Policy-gated.
     pub async fn commit(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         opts: GitCommitOptions,
     ) -> Result<GitOutput> {
         let mut args = vec!["commit".to_string()];
@@ -353,27 +369,30 @@ impl GitTools {
     /// `git checkout`. Policy-gated. With `create`, also creates the branch.
     pub async fn checkout(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         target: String,
         create: bool,
     ) -> Result<GitOutput> {
+        Self::reject_option_like(&target, "checkout target")?;
         let mut args = vec!["checkout".to_string()];
         if create {
             args.push("-b".into());
         }
         args.push(target);
-        self.check_write(ctx, "checkout", &args[1..])
-            .await?;
+        self.check_write(ctx, "checkout", &args[1..]).await?;
         self.run_git_owned(args).await
     }
 
     /// `git reset`. Policy-gated. Hard resets discard work — be sure.
     pub async fn reset(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         opts: GitResetOptions,
     ) -> Result<GitOutput> {
         let mut args = vec!["reset".to_string()];
+        if let Some(target) = &opts.target {
+            Self::reject_option_like(target, "reset target")?;
+        }
         if opts.paths.is_empty() {
             match opts.mode {
                 GitResetMode::Soft => args.push("--soft".into()),
@@ -394,10 +413,14 @@ impl GitTools {
     /// Create a branch. Policy-gated.
     pub async fn branch_create(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         name: String,
         start_point: Option<String>,
     ) -> Result<GitOutput> {
+        Self::reject_option_like(&name, "branch name")?;
+        if let Some(sp) = &start_point {
+            Self::reject_option_like(sp, "start point")?;
+        }
         let mut args = vec!["branch".to_string(), name];
         if let Some(sp) = start_point {
             args.push(sp);
@@ -409,10 +432,11 @@ impl GitTools {
     /// Delete a branch. Policy-gated; force-delete uses `-D`.
     pub async fn branch_delete(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         name: String,
         force: bool,
     ) -> Result<GitOutput> {
+        Self::reject_option_like(&name, "branch name")?;
         let flag = if force { "-D" } else { "-d" };
         let args = vec!["branch".to_string(), flag.into(), name];
         self.check_write(ctx, "branch", &args[1..]).await?;
@@ -422,7 +446,7 @@ impl GitTools {
     /// `git stash` (push/pop/apply/drop/list). Policy-gated except for `list`.
     pub async fn stash(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         opts: GitStashOptions,
     ) -> Result<GitOutput> {
         let mut args = vec!["stash".to_string()];
@@ -458,8 +482,10 @@ mod tests {
 
     async fn init_repo() -> (TempDir, GitTools) {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = PolicyConfig::default();
-        cfg.default = DefaultPolicy::Allow;
+        let cfg = PolicyConfig {
+            default: DefaultPolicy::Allow,
+            ..Default::default()
+        };
         let policy = Arc::new(PolicyEngine::new(cfg));
         let tools = GitTools::new(dir.path(), policy);
         // init repo
@@ -555,12 +581,36 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = PolicyConfig::default();
-        cfg.default = DefaultPolicy::Deny;
+        let cfg = PolicyConfig {
+            default: DefaultPolicy::Deny,
+            ..Default::default()
+        };
         let policy = Arc::new(PolicyEngine::new(cfg));
         let tools = GitTools::new(dir.path(), policy);
         let _ = tools.run_git(&["init", "-q"]).await.unwrap();
         let err = tools.add(None, vec!["x".into()]).await.unwrap_err();
         assert!(err.to_string().contains("Permission denied"));
+    }
+
+    #[tokio::test]
+    async fn read_only_refs_reject_option_like_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PolicyConfig {
+            default: DefaultPolicy::Allow,
+            ..Default::default()
+        };
+        let tools = GitTools::new(dir.path(), Arc::new(PolicyEngine::new(cfg)));
+
+        let err = tools.show("--output=leak".into()).await.unwrap_err();
+        assert!(err.to_string().contains("not a git option"));
+
+        let err = tools
+            .diff(GitDiffOptions {
+                base: Some("--output=leak".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a git option"));
     }
 }

@@ -83,9 +83,17 @@ pub enum Command {
         end: Option<usize>,
     },
     /// First N lines of a file.
-    Head { path: String, #[arg(long, default_value_t = 50)] lines: usize },
+    Head {
+        path: String,
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+    },
     /// Last N lines of a file.
-    Tail { path: String, #[arg(long, default_value_t = 50)] lines: usize },
+    Tail {
+        path: String,
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+    },
     /// Write or overwrite a file.
     Write {
         path: String,
@@ -240,18 +248,15 @@ pub enum Command {
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
-    /// Transport mode (stdio | http | websocket | tcp | unix).
+    /// Transport mode (stdio | http | websocket).
     #[arg(short, long, default_value = "stdio")]
     pub transport: String,
-    /// Port for http/websocket/tcp.
+    /// Port for http/websocket.
     #[arg(long, default_value_t = 3000)]
     pub port: u16,
-    /// Bind address for http/websocket/tcp.
+    /// Bind address for http/websocket.
     #[arg(long, default_value = "127.0.0.1")]
     pub bind: String,
-    /// Unix socket path (for `--transport unix`).
-    #[arg(long)]
-    pub socket: Option<PathBuf>,
     /// Enable OpenTelemetry metrics collection.
     #[arg(long, env = "TURBOEDIT_METRICS")]
     pub enable_metrics: bool,
@@ -396,7 +401,7 @@ impl From<StashActionArg> for GitStashAction {
 pub enum JsonCommand {
     /// Get a value via JSONPath (e.g. `$.name`).
     Get { path: String, json_path: String },
-    /// Set a value via JSONPath. Value is parsed as JSON.
+    /// Set a value via a dot/bracket path. Value is parsed as JSON.
     Set {
         path: String,
         json_path: String,
@@ -430,7 +435,6 @@ pub async fn run(cli: Cli) -> ExitCode {
                 transport: "stdio".into(),
                 port: 3000,
                 bind: "127.0.0.1".into(),
-                socket: None,
                 enable_metrics: false,
             },
         };
@@ -447,9 +451,15 @@ pub async fn run(cli: Cli) -> ExitCode {
 
     // Direct tool invocation — initialise logger to stderr and dispatch.
     init_cli_logger(&cli.log_level);
-    let tools = build_tools(&working_dir, policy_cfg);
 
-    let result = dispatch(&tools, cli.command.unwrap()).await;
+    let command = cli.command.unwrap();
+    if matches!(command, Command::ListTools) {
+        let result = list_tools_json(&working_dir).await;
+        return emit(result, cli.format);
+    }
+
+    let tools = build_tools(&working_dir, policy_cfg);
+    let result = dispatch(&tools, command).await;
     emit(result, cli.format)
 }
 
@@ -481,7 +491,11 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
         C::ReadLines { path, start, end } => tools.read_lines(path, start, end).await,
         C::Head { path, lines } => tools.head(path, lines).await,
         C::Tail { path, lines } => tools.tail(path, lines).await,
-        C::Write { path, from_file, content } => {
+        C::Write {
+            path,
+            from_file,
+            content,
+        } => {
             let body = read_text_input(from_file, content, "content")?;
             tools.write_file(path, body).await
         }
@@ -522,7 +536,11 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
             directory,
             glob,
             max_depth,
-        } => tools.find_in_files(pattern, Some(directory), glob, max_depth).await,
+        } => {
+            tools
+                .find_in_files(pattern, Some(directory), glob, max_depth)
+                .await
+        }
         C::Replace {
             pattern,
             replacement,
@@ -536,7 +554,9 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
                 dry_run,
                 ..Default::default()
             };
-            tools.find_and_replace(pattern, replacement, Some(opts)).await
+            tools
+                .find_and_replace(pattern, replacement, Some(opts))
+                .await
         }
         C::Diff { path1, path2 } => tools.diff_files(path1, path2).await,
         C::Semantic { path } => tools.semantic_search(path).await,
@@ -546,7 +566,11 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
         C::Rollback { path, hash } => tools.rollback(path, hash).await,
         C::Snapshots { path } => tools.list_snapshots(path).await,
         C::WorkspaceSnapshot { message, filter } => {
-            let f = if filter.is_empty() { None } else { Some(filter) };
+            let f = if filter.is_empty() {
+                None
+            } else {
+                Some(filter)
+            };
             tools.create_workspace_snapshot(message, f).await
         }
         C::RestoreWorkspace { hash } => tools.restore_workspace_snapshot(hash).await,
@@ -593,14 +617,16 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
                 dry_run,
                 ..Default::default()
             };
-            tools.bulk_move(pattern, destination, Some(opts)).await
+            tools
+                .bulk_move(None, pattern, destination, Some(opts))
+                .await
         }
         C::BulkDelete { pattern, dry_run } => {
             let opts = BulkOperationOptions {
                 dry_run,
                 ..Default::default()
             };
-            tools.bulk_delete(pattern, Some(opts)).await
+            tools.bulk_delete(None, pattern, Some(opts)).await
         }
         C::LargeFiles { threshold_bytes } => tools.find_large_files(threshold_bytes).await,
         C::Duplicates => tools.find_duplicates().await,
@@ -608,7 +634,7 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
         // diagnostics
         C::Health => tools.health_check().await,
         C::Cwd => tools.get_working_dir().await,
-        C::ListTools => Ok(list_tools_json()),
+        C::ListTools => unreachable!("ListTools is handled before tool dispatch"),
     }
 }
 
@@ -616,7 +642,11 @@ async fn dispatch_git(tools: &McpTools, cmd: GitCommand) -> ProtocolResult<serde
     use GitCommand as G;
     match cmd {
         G::Status => tools.git_status().await,
-        G::Diff { staged, base, paths } => {
+        G::Diff {
+            staged,
+            base,
+            paths,
+        } => {
             let opts = GitDiffOptions {
                 paths,
                 staged,
@@ -697,13 +727,13 @@ async fn dispatch_json(tools: &McpTools, cmd: JsonCommand) -> ProtocolResult<ser
             json_path,
             value,
         } => {
-            let parsed: serde_json::Value =
-                serde_json::from_str(&value).map_err(|e| box_str(&format!("invalid JSON value: {}", e)))?;
+            let parsed: serde_json::Value = serde_json::from_str(&value)
+                .map_err(|e| box_str(&format!("invalid JSON value: {}", e)))?;
             tools.json_set(path, json_path, parsed).await
         }
         J::Merge { path, updates } => {
-            let parsed: serde_json::Value =
-                serde_json::from_str(&updates).map_err(|e| box_str(&format!("invalid JSON: {}", e)))?;
+            let parsed: serde_json::Value = serde_json::from_str(&updates)
+                .map_err(|e| box_str(&format!("invalid JSON: {}", e)))?;
             tools.json_merge(path, parsed).await
         }
     }
@@ -718,8 +748,7 @@ fn read_text_input(
         if f == "-" {
             return read_stdin_to_end();
         }
-        return std::fs::read_to_string(&f)
-            .map_err(|e| box_str(&format!("read {}: {}", f, e)));
+        return std::fs::read_to_string(&f).map_err(|e| box_str(&format!("read {}: {}", f, e)));
     }
     if let Some(c) = inline {
         return Ok(c);
@@ -743,67 +772,29 @@ fn box_str(msg: &str) -> Box<dyn std::error::Error + Send + Sync> {
     Box::<dyn std::error::Error + Send + Sync>::from(msg.to_string())
 }
 
-#[allow(clippy::vec_init_then_push)]
-fn list_tools_json() -> serde_json::Value {
-    // Static list mirrors what the MCP server exposes. Useful for shell
-    // completion and discoverability.
-    let tools = [
-        ("read_file", "Read a file"),
-        ("write_file", "Write a file"),
-        ("edit_file", "Apply SEARCH/REPLACE blocks"),
-        ("delete_file", "Delete a file (idempotent)"),
-        ("move_file", "Move/rename a file"),
-        ("copy_file", "Copy a file"),
-        ("read_lines", "Read line range"),
-        ("head", "First N lines"),
-        ("tail", "Last N lines"),
-        ("read_range", "Read byte range"),
-        ("list_directory", "List directory entries"),
-        ("create_directory", "Create directory"),
-        ("tree", "Tree view"),
-        ("file_stats", "File metadata"),
-        ("list_files_recursive", "Recursive list with glob"),
-        ("find_in_file", "Single-file SIMD search"),
-        ("find_in_files", "Multi-file search"),
-        ("find_and_replace", "Refactor across files"),
-        ("diff_files", "Diff two files"),
-        ("semantic_search", "Tree-sitter symbol list"),
-        ("snapshot", "Snapshot a file"),
-        ("rollback", "Rollback to a hash"),
-        ("list_snapshots", "List file snapshots"),
-        ("create_workspace_snapshot", "Workspace snapshot"),
-        ("restore_workspace_snapshot", "Restore workspace"),
-        ("list_workspace_snapshots", "List workspace snapshots"),
-        ("exec", "Spawn a process (policy-gated)"),
-        ("which", "Locate binary on PATH"),
-        ("env_info", "Host / toolchain info"),
-        ("git_status", "Working tree status"),
-        ("git_diff", "Diff (read-only)"),
-        ("git_log", "Recent commits"),
-        ("git_show", "Show a ref"),
-        ("git_branch_list", "List branches"),
-        ("git_blame", "Blame a file"),
-        ("git_add", "Stage paths (gated)"),
-        ("git_commit", "Commit (gated)"),
-        ("git_checkout", "Switch branches (gated)"),
-        ("git_reset", "Reset (gated)"),
-        ("git_branch_create", "Create branch (gated)"),
-        ("git_branch_delete", "Delete branch (gated)"),
-        ("git_stash", "Stash ops (gated)"),
-        ("json_get", "JSONPath get"),
-        ("json_set", "JSONPath set"),
-        ("json_merge", "JSON merge"),
-        ("bulk_move", "Bulk move via glob (gated)"),
-        ("bulk_delete", "Bulk delete via glob (gated)"),
-        ("find_large_files", "Files over threshold"),
-        ("find_duplicates", "Duplicate-file groups"),
-        ("health_check", "Server health"),
-    ];
-    let arr: Vec<_> = tools
-        .iter()
-        .map(|(name, desc)| serde_json::json!({"name": name, "description": desc}))
+async fn list_tools_json(working_dir: &std::path::Path) -> ProtocolResult<serde_json::Value> {
+    use turbomcp::prelude::{ListToolsContext, RequestContext, WithTools, neutral};
+
+    let server = crate::tools::TurboEditServer::ephemeral(working_dir);
+    let ctx = ListToolsContext::new(RequestContext::default());
+    let listed = server
+        .list_tools(&ctx, neutral::ListParams::new())
+        .await
+        .map_err(|error| box_str(&format!("list tools: {error}")))?;
+    let tools: Vec<_> = listed
+        .tools
+        .into_iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.input_schema,
+                "output_schema": tool.output_schema,
+            })
+        })
         .collect();
-    serde_json::json!({"tools": arr, "count": arr.len()})
+    let count = tools.len();
+    Ok(serde_json::json!({"tools": tools, "count": count}))
 }
 
 fn emit(result: ProtocolResult<serde_json::Value>, fmt: OutputFormat) -> ExitCode {
@@ -834,5 +825,99 @@ fn emit(result: ProtocolResult<serde_json::Value>, fmt: OutputFormat) -> ExitCod
             eprintln!("{}", payload);
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_tools_matches_the_mcp_server_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = list_tools_json(dir.path()).await.unwrap();
+        assert!(!dir.path().join(".turboedit").exists());
+        let tools = catalog["tools"].as_array().unwrap();
+        let mut names: Vec<_> = tools
+            .iter()
+            .map(|tool| {
+                assert_eq!(tool["input_schema"]["type"], "object");
+                tool["name"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("turboedit__")
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        names.sort();
+
+        let mut expected = vec![
+            "apply_patch",
+            "batch_edit",
+            "batch_read",
+            "bulk_delete",
+            "bulk_move",
+            "clear_history",
+            "copy_file",
+            "create_directory",
+            "create_patch",
+            "create_workspace_snapshot",
+            "delete_file",
+            "diff_files",
+            "diff_versions",
+            "edit_file",
+            "env_info",
+            "exec",
+            "exists",
+            "file_stats",
+            "find_and_replace",
+            "find_duplicates",
+            "find_in_file",
+            "find_in_files",
+            "find_large_files",
+            "get_working_directory",
+            "git_add",
+            "git_blame",
+            "git_branch_create",
+            "git_branch_delete",
+            "git_branch_list",
+            "git_checkout",
+            "git_commit",
+            "git_diff",
+            "git_log",
+            "git_reset",
+            "git_show",
+            "git_stash",
+            "git_status",
+            "head",
+            "health_check",
+            "is_directory",
+            "is_file",
+            "json_get",
+            "json_merge",
+            "json_set",
+            "list_directory",
+            "list_files_recursive",
+            "list_snapshots",
+            "list_workspace_snapshots",
+            "merge_file",
+            "move_file",
+            "read_file",
+            "read_lines",
+            "read_range",
+            "restore_workspace_snapshot",
+            "rollback",
+            "semantic_search",
+            "snapshot",
+            "tail",
+            "tree",
+            "which",
+            "write_file",
+        ];
+        expected.sort_unstable();
+
+        assert_eq!(catalog["count"], 61);
+        assert_eq!(names, expected);
     }
 }

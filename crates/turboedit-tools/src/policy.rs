@@ -12,12 +12,27 @@
 //!    user via MCP `elicitation/create` when the request carries a
 //!    bidirectional session; otherwise it falls back to `Deny`.
 
+use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use turbomcp::prelude::RequestContext;
-use turbomcp_types::{ElicitAction, ElicitResult};
+use turbomcp::neutral::{ElicitAction, ElicitParams};
+use turbomcp::prelude::{CallToolContext, McpError};
+
+/// Boxed MCP error so control-flow signals such as the MRTR `InputRequired`
+/// sentinel survive the tool layer's `Box<dyn Error>` result type.
+#[derive(Debug)]
+pub struct McpProtocolError(pub McpError);
+
+impl fmt::Display for McpProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for McpProtocolError {}
 
 /// What the engine decided.
 #[derive(Debug, Clone)]
@@ -60,7 +75,10 @@ pub enum Action {
         count: usize,
     },
     /// Mutating git operation (commit, add, checkout, reset, branch -D, …).
-    GitWrite { operation: String, args: Vec<String> },
+    GitWrite {
+        operation: String,
+        args: Vec<String>,
+    },
     /// Catch-all for ad-hoc risky operations.
     Destructive { description: String },
 }
@@ -156,30 +174,67 @@ impl Default for PolicyConfig {
     }
 }
 
-/// Common dev tools we let through without prompting. Edit through config —
-/// these are conservative defaults that cover the typical Rust / JS / Python
-/// / Go / build workflows.
+/// Common local build and inspection tools we let through without prompting.
+/// Edit through config — these defaults intentionally exclude tools with
+/// broad mutation surfaces that have dedicated typed TurboEdit wrappers.
 fn default_allowlist() -> Vec<String> {
     [
         // Rust
-        "cargo", "rustc", "rustfmt", "clippy", "rustup",
+        "cargo",
+        "rustc",
+        "rustfmt",
+        "clippy",
+        "rustup",
         // JS/TS
-        "node", "npm", "pnpm", "yarn", "bun", "tsc", "eslint", "prettier",
+        "node",
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "tsc",
+        "eslint",
+        "prettier",
         // Python
-        "python", "python3", "pip", "pip3", "pytest", "ruff", "mypy", "black", "uv",
+        "python",
+        "python3",
+        "pip",
+        "pip3",
+        "pytest",
+        "ruff",
+        "mypy",
+        "black",
+        "uv",
         // Go
-        "go", "gofmt", "golangci-lint",
+        "go",
+        "gofmt",
+        "golangci-lint",
         // Java/Kotlin
-        "javac", "java", "gradle", "mvn",
+        "javac",
+        "java",
+        "gradle",
+        "mvn",
         // Build / make
-        "make", "cmake", "bazel", "buck",
+        "make",
+        "cmake",
+        "bazel",
+        "buck",
         // Read-only inspection
-        "ls", "pwd", "echo", "cat", "head", "tail", "wc", "file", "stat",
-        "find", "grep", "rg", "fd", "tree", "which", "type",
-        // Git read ops only — writes are GitWrite which is gated separately
-        "git",
-        // Container/runtime read ops
-        "docker", "podman", "kubectl",
+        "ls",
+        "pwd",
+        "echo",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "file",
+        "stat",
+        "find",
+        "grep",
+        "rg",
+        "fd",
+        "tree",
+        "which",
+        "type",
     ]
     .into_iter()
     .map(String::from)
@@ -191,8 +246,7 @@ fn default_denylist() -> Vec<String> {
         // Filesystem destruction — prefer the typed tools
         "rm", "rmdir", "dd", "shred", "mkfs", "fdisk", "diskutil",
         // Privilege escalation
-        "sudo", "doas", "su", "runas",
-        // System control
+        "sudo", "doas", "su", "runas", // System control
         "shutdown", "reboot", "halt", "poweroff", "init",
         // Networking with side effects
         "iptables", "ufw", "pfctl",
@@ -224,12 +278,18 @@ impl PolicyEngine {
 
     /// Snapshot the current config (useful for `health_check`).
     pub fn snapshot(&self) -> PolicyConfig {
-        self.config.read().expect("policy lock poisoned").clone()
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Replace the config wholesale.
     pub fn set_config(&self, cfg: PolicyConfig) {
-        *self.config.write().expect("policy lock poisoned") = cfg;
+        *self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
     }
 
     /// Decide whether `action` may proceed.
@@ -239,51 +299,52 @@ impl PolicyEngine {
     /// with the static allow/deny rules and the default policy only.
     pub async fn check(
         &self,
-        ctx: Option<&RequestContext>,
+        ctx: Option<&CallToolContext>,
         action: &Action,
-    ) -> PermissionDecision {
+    ) -> Result<PermissionDecision, McpError> {
         let config = self.snapshot();
 
         if config.auto_approve {
-            return PermissionDecision::Allow;
+            return Ok(PermissionDecision::Allow);
         }
 
         let key = action.key();
 
         if config.denylist.iter().any(|d| d == &key) {
-            return PermissionDecision::Deny(format!(
+            return Ok(PermissionDecision::Deny(format!(
                 "`{}` is on the denylist; use a typed turboedit tool instead",
                 key
-            ));
+            )));
         }
 
         if config.allowlist.iter().any(|a| a == &key) {
-            return PermissionDecision::Allow;
+            return Ok(PermissionDecision::Allow);
         }
 
         match config.default {
-            DefaultPolicy::Allow => PermissionDecision::Allow,
-            DefaultPolicy::Deny => PermissionDecision::Deny(format!(
+            DefaultPolicy::Allow => Ok(PermissionDecision::Allow),
+            DefaultPolicy::Deny => Ok(PermissionDecision::Deny(format!(
                 "`{}` is not on the allowlist and the default policy is `deny`",
                 key
-            )),
+            ))),
             DefaultPolicy::Elicit => self.elicit(ctx, action).await,
         }
     }
 
-    /// Ask the user via MCP elicitation. If no session is attached (e.g. CLI
-    /// invocation, stateless HTTP), fall back to a deny.
-    async fn elicit(&self, ctx: Option<&RequestContext>, action: &Action) -> PermissionDecision {
+    /// Ask the user via MCP elicitation. If no client channel is attached
+    /// (e.g. CLI invocation, a client that did not advertise elicitation),
+    /// fall back to a deny. The `InputRequired` sentinel is propagated so the
+    /// transport can drive the MRTR round trip.
+    async fn elicit(
+        &self,
+        ctx: Option<&CallToolContext>,
+        action: &Action,
+    ) -> Result<PermissionDecision, McpError> {
         let Some(ctx) = ctx else {
-            return PermissionDecision::Deny(
+            return Ok(PermissionDecision::Deny(
                 "No session available for permission elicitation; configure allowlist or set --auto-approve".into(),
-            );
+            ));
         };
-        if !ctx.has_session() {
-            return PermissionDecision::Deny(
-                "Transport does not support bidirectional elicitation; configure allowlist or set --auto-approve".into(),
-            );
-        }
 
         let schema = serde_json::json!({
             "type": "object",
@@ -301,27 +362,45 @@ impl PolicyEngine {
             action.describe()
         );
 
-        match ctx.elicit_form(message, schema).await {
-            Ok(ElicitResult { action: act, content, .. }) => match act {
+        let params = ElicitParams::new(message, schema);
+        let timeout_secs = self.snapshot().elicit_timeout_secs;
+        let elicit = ctx.client.elicit("turboedit.permission", params);
+        let outcome = if timeout_secs == 0 {
+            elicit.await
+        } else {
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), elicit).await {
+                Ok(result) => result,
+                Err(_) => {
+                    return Ok(PermissionDecision::Deny(
+                        "Permission request timed out; configure allowlist or --auto-approve"
+                            .into(),
+                    ));
+                }
+            }
+        };
+
+        match outcome {
+            Ok(outcome) => match outcome.action {
                 ElicitAction::Accept => {
-                    let approved = content
-                        .as_ref()
-                        .and_then(|c| c.get("approve"))
+                    let approved = outcome
+                        .content
+                        .get("approve")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     if approved {
-                        PermissionDecision::Allow
+                        Ok(PermissionDecision::Allow)
                     } else {
-                        PermissionDecision::Deny("User declined".into())
+                        Ok(PermissionDecision::Deny("User declined".into()))
                     }
                 }
-                ElicitAction::Decline => PermissionDecision::Deny("User declined".into()),
-                ElicitAction::Cancel => PermissionDecision::Deny("User cancelled".into()),
+                ElicitAction::Decline => Ok(PermissionDecision::Deny("User declined".into())),
+                ElicitAction::Cancel => Ok(PermissionDecision::Deny("User cancelled".into())),
             },
-            Err(e) => PermissionDecision::Deny(format!(
+            Err(McpError::InputRequired) => Err(McpError::InputRequired),
+            Err(e) => Ok(PermissionDecision::Deny(format!(
                 "Permission request failed: {}; configure allowlist or --auto-approve",
                 e
-            )),
+            ))),
         }
     }
 }
@@ -338,7 +417,7 @@ mod tests {
             args: vec!["build".into()],
             cwd: None,
         };
-        assert!(engine.check(None, &action).await.is_allowed());
+        assert!(engine.check(None, &action).await.unwrap().is_allowed());
     }
 
     #[tokio::test]
@@ -349,7 +428,7 @@ mod tests {
             args: vec!["-rf".into(), "/".into()],
             cwd: None,
         };
-        let d = engine.check(None, &action).await;
+        let d = engine.check(None, &action).await.unwrap();
         assert!(!d.is_allowed());
         assert!(d.deny_reason().unwrap().contains("denylist"));
     }
@@ -362,33 +441,48 @@ mod tests {
             args: vec![],
             cwd: None,
         };
-        assert!(!engine.check(None, &action).await.is_allowed());
+        assert!(!engine.check(None, &action).await.unwrap().is_allowed());
     }
 
     #[tokio::test]
     async fn auto_approve_overrides_denylist() {
-        let mut cfg = PolicyConfig::default();
-        cfg.auto_approve = true;
+        let cfg = PolicyConfig {
+            auto_approve: true,
+            ..Default::default()
+        };
         let engine = PolicyEngine::new(cfg);
         let action = Action::Exec {
             command: "rm".into(),
             args: vec![],
             cwd: None,
         };
-        assert!(engine.check(None, &action).await.is_allowed());
+        assert!(engine.check(None, &action).await.unwrap().is_allowed());
     }
 
     #[tokio::test]
     async fn default_allow_lets_unknown_through() {
-        let mut cfg = PolicyConfig::default();
-        cfg.default = DefaultPolicy::Allow;
+        let cfg = PolicyConfig {
+            default: DefaultPolicy::Allow,
+            ..Default::default()
+        };
         let engine = PolicyEngine::new(cfg);
         let action = Action::Exec {
             command: "anything".into(),
             args: vec![],
             cwd: None,
         };
-        assert!(engine.check(None, &action).await.is_allowed());
+        assert!(engine.check(None, &action).await.unwrap().is_allowed());
+    }
+
+    #[tokio::test]
+    async fn git_exec_is_not_allowlisted() {
+        let engine = PolicyEngine::default();
+        let action = Action::Exec {
+            command: "git".into(),
+            args: vec!["reset".into(), "--hard".into()],
+            cwd: None,
+        };
+        assert!(!engine.check(None, &action).await.unwrap().is_allowed());
     }
 
     #[test]
