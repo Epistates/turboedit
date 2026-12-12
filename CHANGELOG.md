@@ -6,6 +6,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- Moved new snapshot databases to `~/.turboedit/profiles/db/` alongside
+  `config/`. Existing project-local history stays in place. Use `turboedit
+  cleanup` to preview stale databases for missing workspaces.
+- Added saved project profiles, server-enforced `read-only`, `read-write`
+  and `allow-all` access modes, and `mcp config` for Codex and JSON clients.
 - MCP discovery now groups 65 operations into 19 tools. Use `--legacy-tools`
   with `serve` or `list-tools` for the individual tool names.
 - Recursive file discovery supports exclusion globs, file size bounds and
