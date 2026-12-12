@@ -25,6 +25,11 @@ use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
 
+/// Canonical example of the edit format. Kept next to the parser so tool
+/// descriptions and error messages can teach the exact syntax.
+pub const SEARCH_REPLACE_FORMAT_EXAMPLE: &str =
+    "<<<<<<< SEARCH\nold text\n=======\nnew text\n>>>>>>> REPLACE";
+
 /// A single SEARCH/REPLACE block
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchReplaceBlock {
@@ -249,23 +254,29 @@ impl EditEngine {
     /// new content
     /// >>>>>>> REPLACE
     /// ```
+    ///
+    /// The parser is deliberately forgiving about the search/replace marker
+    /// width and about payloads that arrive JSON-wrapped or with literal `\n`
+    /// escapes, since those are the most common ways model-generated tool
+    /// arguments get mangled in transit.
     pub fn parse_blocks(&self, input: &str) -> Result<Vec<SearchReplaceBlock>> {
+        let normalized = normalize_edit_input(input);
         let mut blocks = Vec::new();
         let mut current_search = String::new();
         let mut current_replace = String::new();
         let mut state = ParseState::Init;
 
-        for line in input.lines() {
+        for line in normalized.lines() {
             let trimmed = line.trim();
 
             match state {
                 ParseState::Init => {
-                    if trimmed == "<<<<<<< SEARCH" {
+                    if is_search_marker(trimmed) {
                         state = ParseState::InSearch;
                     }
                 }
                 ParseState::InSearch => {
-                    if trimmed == "=======" {
+                    if is_separator_marker(trimmed) {
                         state = ParseState::InReplace;
                     } else {
                         if !current_search.is_empty() {
@@ -275,7 +286,7 @@ impl EditEngine {
                     }
                 }
                 ParseState::InReplace => {
-                    if trimmed == ">>>>>>> REPLACE" {
+                    if is_replace_marker(trimmed) {
                         blocks.push(SearchReplaceBlock {
                             search: current_search.clone(),
                             replace: current_replace.clone(),
@@ -296,15 +307,21 @@ impl EditEngine {
         if state != ParseState::Init {
             return Err(Error::ParseError {
                 reason: format!(
-                    "Incomplete SEARCH/REPLACE block (state: {:?}). Expected >>>>>>> REPLACE",
-                    state
+                    "Incomplete SEARCH/REPLACE block (state: {:?}). Expected format:\n{}\nReceived input starting with: {}",
+                    state,
+                    SEARCH_REPLACE_FORMAT_EXAMPLE,
+                    input_preview(&normalized)
                 ),
             });
         }
 
         if blocks.is_empty() {
             return Err(Error::ParseError {
-                reason: "No SEARCH/REPLACE blocks found in input".to_string(),
+                reason: format!(
+                    "No SEARCH/REPLACE blocks found in input. Expected one or more blocks in this form:\n{}\nReceived input starting with: {}",
+                    SEARCH_REPLACE_FORMAT_EXAMPLE,
+                    input_preview(&normalized)
+                ),
             });
         }
 
@@ -721,6 +738,54 @@ impl EditEngine {
         Ok((result, new_content))
     }
 
+    /// Insert text before a 1-indexed line.
+    ///
+    /// `line` must be in `1..=line_count + 1`; `line_count + 1` appends at
+    /// end of file. The inserted text is normalized to the file's dominant
+    /// line ending and separated from the following line so the original
+    /// content is never joined onto the inserted text.
+    pub fn insert_at_line(&self, content: &str, line: usize, insertion: &str) -> Result<String> {
+        let spans = line_spans(content);
+        let line_count = spans.len();
+        if line == 0 || line > line_count + 1 {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "line {} is out of range: expected 1..={} (1-indexed; {} appends at end of file)",
+                    line,
+                    line_count + 1,
+                    line_count + 1
+                ),
+            });
+        }
+
+        let crlf = content.matches("\r\n").count();
+        let lf = content.matches('\n').count().saturating_sub(crlf);
+        let eol = if crlf > lf { "\r\n" } else { "\n" };
+        let normalized = if eol == "\r\n" {
+            insertion.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            insertion.replace("\r\n", "\n")
+        };
+
+        let mut result = String::with_capacity(content.len() + normalized.len() + eol.len());
+        if line <= line_count {
+            let offset = spans[line - 1].start;
+            result.push_str(&content[..offset]);
+            result.push_str(&normalized);
+            if !normalized.ends_with('\n') {
+                result.push_str(eol);
+            }
+            result.push_str(&content[offset..]);
+        } else {
+            result.push_str(content);
+            if !content.is_empty() && !content.ends_with('\n') {
+                result.push_str(eol);
+            }
+            result.push_str(&normalized);
+        }
+        Ok(result)
+    }
+
     /// Generate a proper unified diff using diffy
     fn generate_unified_diff(&self, old: &str, new: &str) -> String {
         use diffy::create_patch;
@@ -836,6 +901,92 @@ impl Default for EditEngine {
 }
 
 /// Parse state machine
+fn is_search_marker(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("<<<") else {
+        return false;
+    };
+    let rest = rest.trim_start_matches('<').trim();
+    rest == "SEARCH" || rest.starts_with("SEARCH ")
+}
+
+fn is_separator_marker(line: &str) -> bool {
+    // Keep the documented width exactly: short `===`/`====` lines are common
+    // in real file content (Markdown/reStructuredText), so only the standard
+    // seven-character marker is safe to treat as a block separator.
+    line.len() == 7 && line.chars().all(|ch| ch == '=')
+}
+
+fn is_replace_marker(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix(">>>") else {
+        return false;
+    };
+    let rest = rest.trim_start_matches('>').trim();
+    rest == "REPLACE" || rest.starts_with("REPLACE ")
+}
+
+fn input_preview(input: &str) -> String {
+    let first_line = input.lines().next().unwrap_or("");
+    let mut preview: String = first_line.chars().take(120).collect();
+    if first_line.chars().count() > 120 {
+        preview.push('…');
+    }
+    if preview.is_empty() {
+        "<empty>".to_string()
+    } else {
+        format!("{:?}", preview)
+    }
+}
+
+/// Normalize transport-shaped input before line parsing.
+fn normalize_edit_input(input: &str) -> String {
+    normalize_edit_input_inner(input, 0)
+}
+
+fn normalize_edit_input_inner(input: &str, depth: usize) -> String {
+    if depth > 3 {
+        return input.to_string();
+    }
+
+    let trimmed = input.trim();
+    let looks_like_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('"') && trimmed.ends_with('"'));
+    if looks_like_json
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(nested) = find_edit_payload(&value)
+        && nested != input
+    {
+        return normalize_edit_input_inner(&nested, depth + 1);
+    }
+
+    // A model may emit the whole block as an escaped JSON string. In that
+    // case there are no real newlines and the markers can never match.
+    if !input.contains('\n') && input.contains("\\n") {
+        return input
+            .replace("\\r\\n", "\n")
+            .replace("\\n", "\n")
+            .replace("\\t", "\t");
+    }
+
+    input.to_string()
+}
+
+/// Find the string most likely to contain the edit block in a JSON wrapper.
+fn find_edit_payload(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Object(map) => {
+            for key in ["edits", "edit", "input", "content", "text", "patch"] {
+                if let Some(text) = map.get(key).and_then(|v| v.as_str()) {
+                    return Some(text.to_string());
+                }
+            }
+            map.values().find_map(find_edit_payload)
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(find_edit_payload),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ParseState {
     Init,
@@ -963,6 +1114,77 @@ new content
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].search, "old content");
         assert_eq!(blocks[0].replace, "new content");
+    }
+
+    #[test]
+    fn test_parse_block_tolerates_marker_width_and_code_fences() {
+        let engine = EditEngine::new();
+        let input = "```text\n<<<<<< SEARCH\nold\n=======\nnew\n>>>>>> REPLACE\n```\n";
+        let blocks = engine.parse_blocks(input).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].search, "old");
+        assert_eq!(blocks[0].replace, "new");
+    }
+
+    #[test]
+    fn test_parse_block_unescapes_double_encoded_newlines() {
+        let engine = EditEngine::new();
+        let input = r"<<<<<<< SEARCH\nold line\n=======\nnew line\n>>>>>>> REPLACE";
+        let blocks = engine.parse_blocks(input).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].search, "old line");
+        assert_eq!(blocks[0].replace, "new line");
+    }
+
+    #[test]
+    fn test_parse_block_unwraps_nested_edits_json() {
+        let engine = EditEngine::new();
+        let input = r#"{"edits": "<<<<<<< SEARCH\nold line\n=======\nnew line\n>>>>>>> REPLACE"}"#;
+        let blocks = engine.parse_blocks(input).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].search, "old line");
+        assert_eq!(blocks[0].replace, "new line");
+    }
+
+    #[test]
+    fn test_parse_error_teaches_format() {
+        let engine = EditEngine::new();
+        let error = engine
+            .parse_blocks("{not an edit}")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("<<<<<<< SEARCH"));
+        assert!(error.contains(">>>>>>> REPLACE"));
+        assert!(error.contains("{not an edit}"));
+    }
+
+    #[test]
+    fn test_insert_at_line_beginning_middle_and_append() {
+        let engine = EditEngine::new();
+        let content = "one\ntwo\nthree";
+        assert_eq!(
+            engine.insert_at_line(content, 1, "zero").unwrap(),
+            "zero\none\ntwo\nthree"
+        );
+        assert_eq!(
+            engine.insert_at_line(content, 2, "one and a half").unwrap(),
+            "one\none and a half\ntwo\nthree"
+        );
+        assert_eq!(
+            engine.insert_at_line(content, 4, "four").unwrap(),
+            "one\ntwo\nthree\nfour"
+        );
+    }
+
+    #[test]
+    fn test_insert_at_line_preserves_crlf_and_validates_range() {
+        let engine = EditEngine::new();
+        assert_eq!(
+            engine.insert_at_line("a\r\nb", 2, "x\ny").unwrap(),
+            "a\r\nx\r\ny\r\nb"
+        );
+        let error = engine.insert_at_line("a", 3, "x").unwrap_err().to_string();
+        assert!(error.contains("out of range"));
     }
 
     #[test]

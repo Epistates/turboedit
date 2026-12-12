@@ -4905,6 +4905,7 @@ dependencies = [
  "reconcile-text",
  "ropey",
  "serde",
+ "serde_json",
  "sha2",
  "stringzilla",
  "strsim",

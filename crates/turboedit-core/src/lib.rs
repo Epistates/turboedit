@@ -16,7 +16,8 @@ pub mod error;
 
 pub use edit::{
     ConflictRegion, EditConfig, EditEngine, EditResult, HistoryManager, MatchStrategy, MergeResult,
-    SearchReplaceBlock, SearchResult, Snapshot, SnapshotInfo, compute_hash,
+    SEARCH_REPLACE_FORMAT_EXAMPLE, SearchReplaceBlock, SearchResult, Snapshot, SnapshotInfo,
+    compute_hash,
 };
 pub use error::{Error, Result};
 
@@ -24,7 +25,8 @@ pub use error::{Error, Result};
 pub mod prelude {
     pub use crate::edit::{
         ConflictRegion, EditConfig, EditEngine, EditResult, HistoryManager, MatchStrategy,
-        MergeResult, SearchReplaceBlock, SearchResult, SnapshotInfo, compute_hash,
+        MergeResult, SEARCH_REPLACE_FORMAT_EXAMPLE, SearchReplaceBlock, SearchResult, SnapshotInfo,
+        compute_hash,
     };
     pub use crate::error::{Error, Result};
 }
