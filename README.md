@@ -68,6 +68,75 @@ turboedit --working-dir /path/to/project list-tools --format pretty
 19 tools covering 65 operations with their input/output schemas. It is side-effect-free: it does
 not create a `.turboedit` directory.
 
+## Project profiles
+
+Save a directory and its access mode once, then launch it from any directory.
+Each profile gets its own MCP entry, so the same client can use different
+permissions for different projects.
+
+```bash
+turboedit profile create docs /path/to/docs
+turboedit profile create app /path/to/app --access read-write
+
+# Print entries for ~/.codex/config.toml
+turboedit mcp config docs app --client codex
+
+# Or print an mcpServers object for JSON clients
+turboedit mcp config docs app
+```
+
+Merge the output into your client configuration and restart the client.
+The command uses the absolute path of the running binary and prints
+`turboedit-docs` and `turboedit-app` entries. It leaves client files untouched.
+Each server starts with `turboedit serve --transport stdio --profile NAME`.
+
+| Access mode | What TurboEdit permits |
+| --- | --- |
+| `read-only` (profile default) | Read, search, diff, inspect metadata and preview changes. No writes, snapshots, Git or command execution. |
+| `read-write` | Also edit, create, move, copy and delete files, including batch and bulk changes, and use snapshots. No Git or command execution. |
+| `allow-all` | Also run commands and Git without prompting, including actions normally denied. Use only with trusted clients and projects. |
+
+TurboEdit enforces access in both the CLI and MCP tools. A client approval
+cannot override a denial. Read-only sessions skip the snapshot database and
+write probe. Both restricted modes skip toolchain version probes. Inspect
+the effective mode with `get-policy` or the MCP `system` tool's `policy` command.
+
+```bash
+turboedit profile list --format pretty
+turboedit profile show docs
+turboedit --profile docs read README.md
+turboedit --profile app get-policy
+turboedit profile set-access app read-only
+turboedit profile remove docs
+```
+
+Omitting the path on creation uses the current directory. TurboEdit keeps
+configuration and snapshot history together under your home directory.
+
+```text
+~/.turboedit/profiles/
+  config/<name>.json
+  db/<workspace-id>/roots.json
+  db/<workspace-id>/snapshots.db
+```
+
+Set `TURBOEDIT_CONFIG_DIR` to an absolute path to replace `~/.turboedit`.
+Keep the profiles directory outside the projects you expose. Restart
+running servers after changes. Removing a profile leaves the project,
+snapshot history and client entry intact. Remove the corresponding entry
+from the client as well.
+
+For a one-off session, use `turboedit serve --working-dir . --access read-only`.
+With multiple `--root` flags, one access mode applies to all roots. Profiles
+fix the root and access mode. Neither profiles nor explicit modes accept
+runtime root expansion, Docker isolation, `--auto-approve` or `--strict-policy`.
+Without a profile or explicit access mode, the existing defaults below apply.
+
+**Scope matters.** A profile controls calls to that server. Another server,
+a shell, or a client's own tools can have separate access to the same files.
+File tools remain confined to their roots in every mode. Commands launched
+by `allow-all` can access anything available to the server's OS account.
+
 ## Add TurboEdit to an MCP client
 
 <details>
@@ -498,7 +567,8 @@ server was started with `--allow-runtime-roots`.
 `git_blame`, `git_add`, `git_commit`, `git_checkout`, `git_reset`,
 `git_branch_create`, `git_branch_delete`, `git_stash`.
 
-Read-only git tools do not prompt. Git write operations route through the
+The `read-only` and `read-write` access modes disable all Git tools.
+When enabled, Git reads run without prompting. Git writes route through the
 permission policy. The optional `root` selects the Git working directory.
 Git operations can affect the containing repository. To compare two branches
 without checking either out, pass `{"options":{"base":"main..feature"}}` to
@@ -572,7 +642,16 @@ written in a single SQLite transaction. Restoring a workspace snapshot is
 per-file best effort and reports individual failures; it is not an atomic
 whole-workspace transaction.
 
-By default the database is `.turboedit/snapshots.db` under the default root.
+The CLI and MCP server share a database under `~/.turboedit/profiles/db/`.
+The workspace ID depends on the canonical startup directories, their aliases
+and the default root. Two profiles for the same directory share history.
+Moving a project or changing its root set selects a different database.
+Use `turboedit --profile app health` to see the active path.
+
+Older project-local `.turboedit/snapshots.db` files remain untouched.
+TurboEdit starts fresh in central storage. Preserve the old database and
+its journals if you need to recover history with the previous version.
+
 On Unix the directory is restricted to mode `0700` and the database to
 `0600`. Persistent storage is required for workspace snapshots. If the
 database cannot be opened, the server falls back to in-memory file snapshots
@@ -594,6 +673,24 @@ Expiration runs periodically after every 100 successful snapshot or version
 saves in a running instance. These are cleanup targets, not disk quotas.
 Short-lived CLI processes and the in-memory fallback need separate monitoring.
 
+### Clean up stale databases
+
+```bash
+turboedit cleanup --format pretty
+turboedit cleanup --apply
+```
+
+The first command lists eligible stores and their total size. The second
+checks again and permanently removes eligible databases, including workspace
+snapshots, SQLite sidecars and the matching root metadata. Review the paths
+first, especially when working with removable or network drives.
+
+A database qualifies only if **all** its original roots are missing and the
+store has been inactive for at least 30 days. Use `--older-than-days 90`
+on both commands to change the threshold. Even at zero days, cleanup skips
+open TurboEdit databases, unrecognized files, symlinks and stores with
+invalid metadata. It never searches project directories or removes profiles.
+
 ## Configuration and policy
 
 | Setting | Default | Notes |
@@ -608,9 +705,9 @@ Short-lived CLI processes and the in-memory fallback need separate monitoring.
 | Edit timeout | 30,000 ms | Bounds the caller's wait for CPU-intensive matching. |
 | Snapshot retention | 7 days / 100 per file / 10,000 total | Set to zero to disable the corresponding limit. |
 
-The CLI and server use these defaults. Embedders can override them through
-`FileToolsConfig` and `RootResolver`; there is no runtime configuration file
-yet. Runtime-added roots are process-local and are not persisted.
+[Project profiles](#project-profiles) persist a single directory and its access
+mode. Embedders can configure `FileToolsConfig` and `RootResolver`.
+Runtime-added roots are process-local and are not persisted.
 
 For an editing session without approval prompts or model-initiated builds, run
 
@@ -625,7 +722,7 @@ including deletes, batch edits, and search and replace, remain enabled.
 Git reads and environment diagnostics remain available. Run builds in an
 isolated runner if the model can edit build inputs.
 
-Without strict mode, process and git-write operations use this policy:
+Without an explicit access mode, profile or strict mode, process and Git write operations use the following policy.
 
 1. `--auto-approve` bypasses the policy. Use it only in trusted automation.
 2. A matching denylist entry wins over the allowlist.

@@ -23,12 +23,17 @@ publishing details.
 
 TurboEdit gives an MCP client scoped access to one or more configured
 filesystem roots and explicitly enabled developer tools. The primary security
-boundary is the selected canonical root plus the permission policy for
-process and git-write operations. Treat every configured root as data the
-client may read and modify.
+boundary combines canonical roots, the selected access mode and the process
+policy. Clients can read every configured root and can modify files unless
+the server runs with read-only access.
 
 ### What TurboEdit protects against
 
+- **Client approval overriding project access** — a read-only server rejects
+  file mutations before they reach disk and never opens snapshot storage.
+  Both read-only and read-write modes disable Git, process execution and
+  toolchain probes. Profiles are loaded on launch. Restart each server
+  to apply a policy change.
 - **Root escapes** — paths are lexically normalized and canonicalized,
   including the nearest existing ancestor for new files. Symlink chains that
   resolve outside the selected root are rejected. Broken symlinks are
@@ -70,8 +75,11 @@ client may read and modify.
 - **Repository scope** — Git can discover a repository above the selected
   working directory. Use a dedicated checkout and trusted Git configuration.
 
-- **A malicious or compromised MCP client** — a client can read and modify
-  every file under every configured root. Choose roots as carefully as you
+- **A malicious or compromised MCP client** — a client can use
+  any access granted to it, including through other servers or local tools.
+  Avoid exposing overlapping projects with different permissions.
+  An `allow-all` process can reach outside the project and modify profile
+  files with the operator's privileges. Choose roots as carefully as you
   would choose a shell's current directory. Runtime root requests do not
   change this: approval must come from the user, not the client.
 - **Allowlisted process execution** — interpreters, package managers, and
@@ -83,7 +91,7 @@ client may read and modify.
   authenticated TLS proxy. `--auto-approve` is unsafe on a shared listener.
 - **A malicious local user or administrator** — TurboEdit does not defend
   against another process running with the same OS privileges, tampering
-  with `.turboedit/snapshots.db`, or modifying the binary.
+  with `~/.turboedit/profiles/`, or modifying the binary.
 - **Secrets readable by the client** — files in every configured root,
   command output, and environment values explicitly passed to `exec` can be
   returned to the MCP client. `env_info` uses a curated subset, but `exec`
@@ -106,12 +114,11 @@ client may read and modify.
 - Use `--strict-policy` to deny `exec`, Git writes, and bulk moves and deletes
   while keeping file editing and previews. Individual file deletes and edits
   remain available. Run untrusted builds in a separate isolated environment.
-- Ignore `.turboedit/` in version control. On initialization TurboEdit creates
-  a local ignore file covering SQLite storage and journals when none exists.
-  It preserves custom ignore files. Ignore rules cannot protect files already
-  tracked by Git. Review tracked files and prior commits separately.
-- Keep `.turboedit/` private to the OS account. Snapshot contents include
-  file data and may outlive the files they came from.
+- Keep `~/.turboedit/profiles/` private and outside exposed roots. A database
+  contains file contents that can outlive a project. Review `turboedit cleanup`
+  before using `--apply`, particularly when a volume is offline.
+- Earlier versions stored snapshots in each project. Keep those legacy
+  `.turboedit/` directories out of version control and protect their journals.
 - Put HTTP deployments behind authentication, TLS, request-size limits, and
   appropriate network policy.
 - Review workspace-restore results. Workspace restore is per-file best effort

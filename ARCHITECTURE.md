@@ -71,6 +71,21 @@ for duplicate detection.
    generated server catalog through a side-effect-free in-memory server,
    preventing the CLI and MCP catalog from drifting.
 
+## Project profiles and access modes
+
+The CLI resolves `--profile` from operator-owned JSON before constructing
+the toolkits. Each profile binds one canonical directory to an access mode.
+Management and MCP configuration generation are CLI-only. For a one-off
+`--access` session, the same mode covers every configured root.
+`RootResolver` carries that mode across clones and selected Git roots.
+
+`FileTools` checks writes before filesystem changes, including snapshot
+operations. Read-only sessions skip SQLite initialization and the write
+probe. Restricted modes also block Git and process execution before
+elicitation and omit toolchain probes. `McpTools` sets the action policy
+for bulk operations and reports the active mode through diagnostics.
+Both catalogs use the same handlers and keep previews available.
+
 ## Filesystem Roots
 
 `RootResolver` owns a thread-safe `BTreeMap` of root aliases to canonical
@@ -165,6 +180,18 @@ the first. Match positions remain byte-accurate across CRLF and Unicode
 boundaries, and replacement line endings follow the file's dominant style.
 
 ## Snapshots And Concurrency
+
+Configuration lives in `~/.turboedit/profiles/config/`. The sibling `db/`
+directory holds one SQLite store per BLAKE3 hash of the serialized startup
+root list. The list records aliases, canonical paths and the default root.
+The profile name and access mode do not affect the key. Read-only sessions
+never initialize a store.
+
+A short registry lock serializes database registration and cleanup. A
+shared lock on `roots.json` lives through the last cloned SQLite handle.
+Cleanup requires an exclusive lock, matching root metadata, missing workspace
+directories and an expired inactivity interval. Only recognized files are
+eligible for explicit removal.
 
 - File snapshots are content-addressed by the core NFC-normalized SHA-256
   hash. Their lookup key is a root-qualified path for non-default roots.
