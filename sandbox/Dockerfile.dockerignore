@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!README.md
+!crates/
+!crates/*/
+!crates/*/Cargo.toml
+!crates/*/src/
+!crates/*/src/**/*.rs

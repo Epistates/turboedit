@@ -1,0 +1,25 @@
+# For a trusted project's .codex/config.toml. Do not mix with sandbox_mode.
+approval_policy = "on-request"
+default_permissions = "turboedit"
+
+[permissions.turboedit]
+extends = ":workspace"
+
+[permissions.turboedit.network]
+enabled = false
+
+[permissions.turboedit.filesystem]
+"~/.ssh" = "deny"
+"~/.aws" = "deny"
+"~/.azure" = "deny"
+"~/.config/gcloud" = "deny"
+"~/.kube" = "deny"
+"~/.docker/config.json" = "deny"
+"~/.codex/auth.json" = "deny"
+
+[permissions.turboedit.filesystem.":workspace_roots"]
+"**/.env" = "deny"
+"**/.env.*" = "deny"
+"**/*.key" = "deny"
+"**/*.pem" = "deny"
+"**/.turboedit/snapshots.db*" = "deny"
