@@ -43,6 +43,9 @@ pub struct FileToolsConfig {
     pub max_depth: usize,
     /// Rate limit: requests per second (default: 100)
     pub rate_limit_per_second: u32,
+    /// Optional storage parent for embedders. The managed db/ subdirectory
+    /// defaults to ~/.turboedit/profiles/db/ when this is unset.
+    pub snapshot_dir: Option<PathBuf>,
     /// Enable SQLite WAL mode (default: true)
     pub sqlite_wal_mode: bool,
     /// Request timeout in seconds (default: 300)
@@ -70,6 +73,7 @@ impl Default for FileToolsConfig {
             max_batch_files: 1000,
             max_depth: 20,
             rate_limit_per_second: 100,
+            snapshot_dir: None,
             sqlite_wal_mode: true,
             request_timeout_secs: 300,
             enable_metrics: true,
@@ -366,25 +370,7 @@ impl FileTools {
 
     /// Create new file tools with custom configuration
     pub fn with_config(working_dir: impl AsRef<Path>, config: FileToolsConfig) -> Self {
-        let roots = RootResolver::single(working_dir);
-        let (snapshot_store, status) = match Self::init_snapshot_store(
-            roots.default_path(),
-            config.sqlite_wal_mode,
-        ) {
-            Ok((store, path)) => {
-                info!(path = %path.display(), "Initialized persistent snapshot store");
-                (Some(store), SnapshotStoreStatus::Persistent(path))
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to initialize persistent snapshot store: {}. Using in-memory fallback.",
-                    e
-                );
-                (None, SnapshotStoreStatus::InMemory(e.to_string()))
-            }
-        };
-
-        Self::from_parts(roots, config, snapshot_store, status)
+        Self::with_resolver(RootResolver::single(working_dir), config)
     }
 
     /// Create file tools with multiple named roots.
@@ -400,11 +386,14 @@ impl FileTools {
     }
 
     /// Create file tools around an existing root resolver.
-    pub fn with_resolver(roots: RootResolver, config: FileToolsConfig) -> Self {
-        let (snapshot_store, status) = match Self::init_snapshot_store(
-            roots.default_path(),
-            config.sqlite_wal_mode,
-        ) {
+    pub fn with_resolver(roots: RootResolver, mut config: FileToolsConfig) -> Self {
+        if roots.access().is_some() {
+            config.allow_runtime_roots = false;
+        }
+        if roots.read_only() {
+            return Self::from_parts(roots, config, None, SnapshotStoreStatus::Disabled);
+        }
+        let (snapshot_store, status) = match crate::storage::open(&roots, &config) {
             Ok((store, path)) => {
                 info!(path = %path.display(), "Initialized persistent snapshot store");
                 (Some(store), SnapshotStoreStatus::Persistent(path))
@@ -481,66 +470,6 @@ impl FileTools {
             snapshot_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             expiration_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
-    }
-
-    /// Initialize snapshot storage without following a `.turboedit` symlink
-    /// outside the workspace.
-    fn init_snapshot_store(working_dir: &Path, wal_mode: bool) -> Result<(SnapshotStore, PathBuf)> {
-        let snapshot_dir = working_dir.join(".turboedit");
-
-        // A storage alias could change permissions on an unrelated directory.
-        if snapshot_dir.is_symlink() {
-            return Err(Error::path_traversal(snapshot_dir));
-        }
-
-        std::fs::create_dir_all(&snapshot_dir).map_err(|e| {
-            Error::Other(format!(
-                "Failed to create snapshot directory {:?}: {}",
-                snapshot_dir, e
-            ))
-        })?;
-        let snapshot_dir = snapshot_dir.canonicalize().map_err(Error::io)?;
-        if !snapshot_dir.starts_with(working_dir) {
-            return Err(Error::path_traversal(snapshot_dir));
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&snapshot_dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(Error::io)?;
-        }
-
-        // Ignore SQLite journals too. A repository-level *.db pattern misses
-        // the WAL, which may contain entire previous versions of edited files.
-        let ignore = snapshot_dir.join(".gitignore");
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(ignore)
-        {
-            Ok(mut file) => {
-                use std::io::Write;
-                file.write_all(b"/snapshots.db*\n/.gitignore\n")
-                    .map_err(Error::io)?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(Error::io(error)),
-        }
-        for name in [
-            "snapshots.db",
-            "snapshots.db-wal",
-            "snapshots.db-shm",
-            "snapshots.db-journal",
-        ] {
-            let entry = snapshot_dir.join(name);
-            if entry.is_symlink() {
-                return Err(Error::path_traversal(entry));
-            }
-        }
-        let db_path = snapshot_dir.join("snapshots.db");
-        let store = SnapshotStore::new(&db_path, wal_mode)?;
-        Ok((store, db_path))
     }
 
     /// Create file tools with current directory as working dir
@@ -691,7 +620,7 @@ impl FileTools {
 
         let can_read = std::fs::read_dir(resolved).is_ok();
 
-        let can_write = {
+        let can_write = !self.roots.read_only() && {
             use std::io::Write;
 
             let nonce = std::time::SystemTime::now()
@@ -846,6 +775,7 @@ impl FileTools {
     /// Write file contents with proper flush (creates parent directories as needed)
     #[instrument(skip(self, content), fields(path = %path, content_len = content.len()))]
     pub async fn write_file(&self, path: &str, content: &str) -> Result<()> {
+        self.roots.require_write()?;
         let guard = get_metrics().map(|m| m.operation_start("write_file"));
         self.check_write_size(content.len())?;
         let content_len = content.len() as u64;
@@ -905,6 +835,9 @@ impl FileTools {
         expected_hash: Option<&str>,
         dry_run: bool,
     ) -> Result<EditResult> {
+        if !dry_run {
+            self.roots.require_write()?;
+        }
         let guard = get_metrics().map(|m| m.operation_start("edit_file"));
 
         self.check_rate_limit().await?;
@@ -1021,6 +954,9 @@ impl FileTools {
         expected_hash: Option<&str>,
         dry_run: bool,
     ) -> Result<EditResult> {
+        if !dry_run {
+            self.roots.require_write()?;
+        }
         let guard = get_metrics().map(|m| m.operation_start("insert_lines"));
 
         self.check_rate_limit().await?;
@@ -1104,6 +1040,7 @@ impl FileTools {
     /// Delete file (idempotent - succeeds if file doesn't exist)
     #[instrument(skip(self), fields(path = %path))]
     pub async fn delete_file(&self, path: &str) -> Result<DeleteResult> {
+        self.roots.require_write()?;
         self.check_rate_limit().await?;
         let resolved = self.resolve_entry_path(path)?;
 
@@ -1132,6 +1069,7 @@ impl FileTools {
     /// Move/rename file
     #[instrument(skip(self), fields(from = %from, to = %to))]
     pub async fn move_file(&self, from: &str, to: &str) -> Result<()> {
+        self.roots.require_write()?;
         self.check_rate_limit().await?;
         let from_path = self.resolve_entry_path(from)?;
         let to_path = self.resolve_entry_path(to)?;
@@ -1152,6 +1090,7 @@ impl FileTools {
     /// Copy file
     #[instrument(skip(self), fields(from = %from, to = %to))]
     pub async fn copy_file(&self, from: &str, to: &str) -> Result<()> {
+        self.roots.require_write()?;
         self.check_rate_limit().await?;
         let from_path = self.resolve_path(from)?;
         let to_path = self.resolve_path(to)?;
@@ -1195,6 +1134,7 @@ impl FileTools {
 
     /// Create directory (idempotent)
     pub async fn create_directory(&self, path: &str) -> Result<CreateDirResult> {
+        self.roots.require_write()?;
         self.check_rate_limit().await?;
         let resolved = self.resolve_path(path)?;
 
@@ -1299,6 +1239,7 @@ impl FileTools {
     /// Create a snapshot of file content for rollback (persistent)
     #[instrument(skip(self), fields(path = %path))]
     pub async fn snapshot(&self, path: &str, message: Option<String>) -> Result<String> {
+        self.roots.require_write()?;
         let guard = get_metrics().map(|m| m.operation_start("snapshot"));
 
         self.check_rate_limit().await?;
@@ -1426,6 +1367,7 @@ impl FileTools {
     /// Rollback file to a previous snapshot
     #[instrument(skip(self), fields(path = %path, hash = %hash))]
     pub async fn rollback(&self, path: &str, hash: &str) -> Result<()> {
+        self.roots.require_write()?;
         let guard = get_metrics().map(|m| m.operation_start("rollback"));
 
         self.check_rate_limit().await?;
@@ -1541,6 +1483,7 @@ impl FileTools {
 
     /// Clear history for a specific file
     pub async fn clear_history(&self, path: &str) -> Result<()> {
+        self.roots.require_write()?;
         let storage_key = self.storage_key(path)?;
         // Clear from persistent storage (async to avoid blocking)
         let store_opt = self
@@ -1609,6 +1552,12 @@ impl FileTools {
 
     /// Perform multiple edit/write/delete operations in a batch
     pub async fn batch_edit(&self, operations: Vec<BatchEditOp>) -> Result<BatchEditResponse> {
+        if operations
+            .iter()
+            .any(|op| !matches!(op, BatchEditOp::Edit { dry_run: true, .. }))
+        {
+            self.roots.require_write()?;
+        }
         if operations.len() > self.config.max_batch_files {
             return Err(Error::Other(format!(
                 "Batch size {} exceeds maximum {}",
@@ -1704,6 +1653,7 @@ impl FileTools {
         base_hash: &str,
         their_content: &str,
     ) -> Result<MergeResult> {
+        self.roots.require_write()?;
         let guard = get_metrics().map(|m| m.operation_start("merge_file"));
 
         let base_content = match self.load_snapshot_content(path, base_hash).await {
@@ -1940,6 +1890,7 @@ impl FileTools {
 
     /// Apply a unified diff patch using diffy
     pub async fn apply_patch(&self, path: &str, patch: &str) -> Result<ApplyPatchResult> {
+        self.roots.require_write()?;
         let old_content = self.read_file(path).await?;
         let old_hash = compute_hash(&old_content);
 
@@ -2086,6 +2037,8 @@ impl FileTools {
 
     /// Get git status for a selected root.
     pub async fn git_status_for_root(&self, root: Option<&str>) -> Result<GitStatusInfo> {
+        // Status can consult repository-defined filters.
+        self.roots.require_processes()?;
         let root_path = match root {
             Some(selector) => self.roots.resolve_root_selector(selector)?.path,
             None => self.roots.default_path().to_path_buf(),
@@ -2167,6 +2120,7 @@ impl FileTools {
         message: String,
         filters: Option<Vec<String>>,
     ) -> Result<WorkspaceSnapshot> {
+        self.roots.require_write()?;
         let store = self
             .snapshot_store
             .read()
@@ -2253,6 +2207,7 @@ impl FileTools {
         &self,
         workspace_hash: String,
     ) -> Result<serde_json::Value> {
+        self.roots.require_write()?;
         // Get files from persistent storage (async to avoid blocking)
         let store_opt = self
             .snapshot_store
@@ -2457,6 +2412,9 @@ impl FileTools {
     ) -> Result<FindAndReplaceResult> {
         let opts = options.unwrap_or_default();
 
+        if !opts.dry_run {
+            self.roots.require_write()?;
+        }
         if pattern.is_empty() {
             return Err(Error::Other("Search pattern cannot be empty".to_string()));
         }
@@ -2625,6 +2583,9 @@ impl FileTools {
         destination: Option<String>,
         opts: &BulkOperationOptions,
     ) -> Result<Vec<BulkOpDetails>> {
+        if !opts.dry_run {
+            self.roots.require_write()?;
+        }
         let mut files = self
             .list_files_recursive_for_root(root, Some(pattern), None)
             .await?;
@@ -2918,6 +2879,7 @@ impl FileTools {
         json_path: String,
         value: serde_json::Value,
     ) -> Result<JsonSetResult> {
+        self.roots.require_write()?;
         let content = self.read_file(&path).await?;
         let old_hash = compute_hash(&content);
 
@@ -2991,6 +2953,7 @@ impl FileTools {
         path: String,
         updates: serde_json::Value,
     ) -> Result<JsonSetResult> {
+        self.roots.require_write()?;
         let content = self.read_file(&path).await?;
         let old_hash = compute_hash(&content);
 
@@ -3940,7 +3903,8 @@ mod tests {
         let status = tools.snapshot_store_status();
         match status {
             SnapshotStoreStatus::Persistent(path) => {
-                assert!(path.to_string_lossy().contains(".turboedit"));
+                assert!(path.starts_with(crate::storage::profiles_dir().unwrap().join("db")));
+                assert!(!temp_dir.path().join(".turboedit").exists());
             }
             SnapshotStoreStatus::InMemory(reason) => {
                 // This is also acceptable if persistent storage fails
@@ -3954,7 +3918,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn snapshot_directory_symlink_cannot_create_outside_workspace() {
+    fn local_snapshot_symlink_is_ignored() {
         let workspace = tempfile::TempDir::new().unwrap();
         let outside = tempfile::TempDir::new().unwrap();
         let outside_target = outside.path().join("new-state");
@@ -3965,7 +3929,7 @@ mod tests {
         assert!(!outside_target.exists());
         assert!(matches!(
             tools.snapshot_store_status(),
-            SnapshotStoreStatus::InMemory(_)
+            SnapshotStoreStatus::Persistent(_)
         ));
     }
 
@@ -3975,18 +3939,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let workspace = tempfile::TempDir::new().unwrap();
-        let _tools = FileTools::new(workspace.path());
-
-        let directory_mode = std::fs::metadata(workspace.path().join(".turboedit"))
+        let tools = FileTools::new(workspace.path());
+        let SnapshotStoreStatus::Persistent(db) = tools.snapshot_store_status() else {
+            panic!("expected persistent storage");
+        };
+        let directory_mode = std::fs::metadata(db.parent().unwrap())
             .unwrap()
             .permissions()
             .mode()
             & 0o777;
-        let database_mode = std::fs::metadata(workspace.path().join(".turboedit/snapshots.db"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
+        let database_mode = std::fs::metadata(db).unwrap().permissions().mode() & 0o777;
         assert_eq!(directory_mode, 0o700);
         assert_eq!(database_mode, 0o600);
     }
@@ -4171,23 +4133,14 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_ignore_covers_sidecars_and_preserves_custom_rules() {
+    fn snapshot_storage_does_not_modify_legacy_state() {
         let dir = tempfile::tempdir().unwrap();
-        let ignore = dir.path().join(".turboedit/.gitignore");
-        drop(FileTools::new(dir.path()));
-        let mut builder = ignore::gitignore::GitignoreBuilder::new(ignore.parent().unwrap());
-        assert!(builder.add(&ignore).is_none());
-        let rules = builder.build().unwrap();
-        for name in [
-            "snapshots.db",
-            "snapshots.db-shm",
-            "snapshots.db-wal",
-            "snapshots.db-journal",
-        ] {
-            assert!(rules.matched(name, false).is_ignore(), "{name}");
-        }
+        let local = dir.path().join(".turboedit");
+        std::fs::create_dir(&local).unwrap();
+        let ignore = local.join(".gitignore");
         std::fs::write(&ignore, "custom").unwrap();
         drop(FileTools::new(dir.path()));
         assert_eq!(std::fs::read_to_string(ignore).unwrap(), "custom");
+        assert_eq!(std::fs::read_dir(local).unwrap().count(), 1);
     }
 }

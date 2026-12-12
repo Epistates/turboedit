@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::Path;
 
 use tempfile::TempDir;
@@ -12,7 +14,7 @@ fn tools_for(first: &Path, second: &Path) -> FileTools {
             NamedRoot::new("backend", second),
         ],
         None,
-        FileToolsConfig::default(),
+        common::config(),
     )
     .unwrap()
 }
@@ -309,10 +311,7 @@ fn runtime_root_tool_requires_operator_opt_in() {
         .root_resolver()
         .clone();
 
-    let denied = McpTools::new(FileTools::with_resolver(
-        resolver.clone(),
-        FileToolsConfig::default(),
-    ));
+    let denied = McpTools::new(FileTools::with_resolver(resolver.clone(), common::config()));
     let error = denied
         .add_root("docs".to_string(), added.path().display().to_string())
         .unwrap_err();
@@ -322,7 +321,7 @@ fn runtime_root_tool_requires_operator_opt_in() {
         resolver,
         FileToolsConfig {
             allow_runtime_roots: true,
-            ..FileToolsConfig::default()
+            ..common::config()
         },
     ));
     let root = allowed

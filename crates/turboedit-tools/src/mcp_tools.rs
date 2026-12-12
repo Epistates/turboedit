@@ -15,7 +15,7 @@ use crate::git_tools::{
 };
 use crate::policy::{Action, McpProtocolError, PermissionDecision, PolicyConfig, PolicyEngine};
 use crate::response::StandardResponse;
-use crate::roots::RootInfo;
+use crate::roots::{AccessMode, RootInfo};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -67,8 +67,23 @@ impl McpTools {
 
     /// Create with a specific policy configuration.
     pub fn with_policy(tools: FileTools, policy_cfg: PolicyConfig) -> Self {
-        let policy = Arc::new(PolicyEngine::new(policy_cfg));
         let roots = tools.root_resolver().clone();
+        let policy = Arc::new(PolicyEngine::new(match roots.access() {
+            Some(AccessMode::AllowAll) => PolicyConfig {
+                auto_approve: true,
+                ..PolicyConfig::default()
+            },
+            Some(mode) => PolicyConfig {
+                default: crate::DefaultPolicy::Deny,
+                allowlist: if mode == AccessMode::ReadWrite {
+                    vec!["bulk_move".into(), "bulk_delete".into()]
+                } else {
+                    Vec::new()
+                },
+                ..PolicyConfig::default()
+            },
+            None => policy_cfg,
+        }));
         let commands = CommandTools::with_roots(roots.clone(), policy.clone());
         let git = GitTools::with_roots(roots, policy.clone());
         Self {
@@ -311,6 +326,12 @@ impl McpTools {
         dry_run: bool,
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
+        if !dry_run {
+            self.tools
+                .root_resolver()
+                .require_write()
+                .map_err(protocol_err)?;
+        }
         self.tools
             .check_write_size(content.len())
             .map_err(protocol_err)?;
@@ -1258,13 +1279,21 @@ impl McpTools {
 
     // ==================== Health Check ====================
 
+    fn effective_policy(&self) -> serde_json::Value {
+        let mut policy = serde_json::to_value(self.policy.snapshot()).unwrap_or_default();
+        if let Some(access) = self.tools.root_resolver().access() {
+            policy["access"] = serde_json::json!(access);
+        }
+        policy
+    }
+
     /// Effective permission policy, including allow/deny rules and defaults.
     pub async fn get_policy(&self) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         wrap_response(StandardResponse::success(
             "get_policy",
             serde_json::json!({
-                "policy": serde_json::to_value(self.policy.snapshot()).unwrap_or_default()
+                "policy": self.effective_policy()
             }),
             start,
         ))
@@ -1307,14 +1336,19 @@ impl McpTools {
             "search_simd",
             "edit_fuzzy_matching",
             "3way_merge",
-            "git_integration",
             "json_operations",
             "bulk_operations",
             "rate_limiting",
-            "command_execution",
             "permission_policy",
-            "elicitation_prompts",
         ];
+        let roots = self.tools.root_resolver();
+        if roots.permits_processes() {
+            capabilities.extend([
+                "git_integration",
+                "command_execution",
+                "elicitation_prompts",
+            ]);
+        }
         if persistent_snapshots {
             capabilities.push("persistent_snapshots");
             capabilities.push("workspace_snapshots");
@@ -1329,7 +1363,7 @@ impl McpTools {
         wrap_response(StandardResponse::success(
             "health_check",
             serde_json::json!({
-                "status": if persistent_snapshots { "healthy" } else { "degraded" },
+                "status": if persistent_snapshots || roots.read_only() { "healthy" } else { "degraded" },
                 "version": env!("CARGO_PKG_VERSION"),
                 "working_directory": self.tools.working_dir_string(),
                 "roots": self.tools.roots(),
@@ -1344,7 +1378,7 @@ impl McpTools {
                     "edit_timeout_ms": config.edit_timeout_ms
                 },
                 "capabilities": capabilities,
-                "policy": serde_json::to_value(self.policy.snapshot()).unwrap_or_default()
+                "policy": self.effective_policy()
             }),
             start,
         ))

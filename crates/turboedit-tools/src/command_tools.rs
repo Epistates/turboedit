@@ -238,6 +238,7 @@ impl CommandTools {
         args: Vec<String>,
         opts: ExecOptions,
     ) -> Result<ExecResult> {
+        self.roots.require_processes()?;
         let cwd_str = opts.cwd.clone();
         let resolved_cwd = self.resolve_cwd(cwd_str.as_deref())?;
 
@@ -330,7 +331,11 @@ impl CommandTools {
     /// Snapshot the host environment. No permission needed — read-only.
     /// Returns toolchain versions for binaries that respond to `--version`.
     pub async fn env_info(&self) -> EnvInfo {
-        let toolchains = collect_toolchain_versions().await;
+        let toolchains = if self.roots.permits_processes() {
+            collect_toolchain_versions().await
+        } else {
+            HashMap::new()
+        };
         EnvInfo {
             os: std::env::consts::OS.to_string(),
             family: std::env::consts::FAMILY.to_string(),

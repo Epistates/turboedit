@@ -1,8 +1,14 @@
 //! Integration tests for turboedit-tools
 
+mod common;
+
 use tempfile::TempDir;
 use turboedit_core::compute_hash;
 use turboedit_tools::{FileTools, FindAndReplaceOptions};
+
+fn test_tools(path: &std::path::Path) -> FileTools {
+    FileTools::with_config(path, common::config())
+}
 
 /// Helper to create a test directory structure
 async fn setup_test_dir() -> TempDir {
@@ -32,7 +38,7 @@ async fn setup_test_dir() -> TempDir {
 #[tokio::test]
 async fn test_path_traversal_protection() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     // Try to escape working directory
     let result = tools.read_file("../../../etc/passwd").await;
@@ -42,7 +48,7 @@ async fn test_path_traversal_protection() {
 #[tokio::test]
 async fn test_relative_path_resolution() {
     let temp_dir = setup_test_dir().await;
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let content = tools.read_file("test.txt").await.unwrap();
     assert_eq!(content, "test content");
@@ -51,7 +57,7 @@ async fn test_relative_path_resolution() {
 #[tokio::test]
 async fn test_nested_relative_path() {
     let temp_dir = setup_test_dir().await;
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let content = tools.read_file("subdir/file.txt").await.unwrap();
     assert_eq!(content, "subdir content");
@@ -60,7 +66,7 @@ async fn test_nested_relative_path() {
 #[tokio::test]
 async fn test_path_with_parent_dir_component() {
     let temp_dir = setup_test_dir().await;
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     // Create a file and try to access it with ../
     tokio::fs::write(temp_dir.path().join("test2.txt"), "content2")
@@ -76,7 +82,7 @@ async fn test_path_with_parent_dir_component() {
 #[tokio::test]
 async fn test_unicode_path() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     // Create file with unicode name
     tokio::fs::write(temp_dir.path().join("日本語.txt"), "unicode content")
@@ -90,7 +96,7 @@ async fn test_unicode_path() {
 #[tokio::test]
 async fn test_path_with_spaces() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tokio::fs::write(temp_dir.path().join("file with spaces.txt"), "spaced")
         .await
@@ -105,7 +111,7 @@ async fn test_path_with_spaces() {
 #[tokio::test]
 async fn test_read_existing_file() {
     let temp_dir = setup_test_dir().await;
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let content = tools.read_file("test.txt").await.unwrap();
     assert_eq!(content, "test content");
@@ -114,7 +120,7 @@ async fn test_read_existing_file() {
 #[tokio::test]
 async fn test_read_nonexistent_file() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let result = tools.read_file("nonexistent.txt").await;
     assert!(result.is_err());
@@ -123,7 +129,7 @@ async fn test_read_nonexistent_file() {
 #[tokio::test]
 async fn test_write_new_file() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("new.txt", "new content").await.unwrap();
 
@@ -136,7 +142,7 @@ async fn test_write_new_file() {
 #[tokio::test]
 async fn test_write_overwrites_existing() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tokio::fs::write(temp_dir.path().join("file.txt"), "original")
         .await
@@ -153,7 +159,7 @@ async fn test_write_overwrites_existing() {
 #[tokio::test]
 async fn test_write_creates_parent_directories() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools
         .write_file("deep/nested/path/file.txt", "content")
@@ -169,7 +175,7 @@ async fn test_write_creates_parent_directories() {
 #[tokio::test]
 async fn test_read_after_write_consistency() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let test_content = "test consistency";
     tools.write_file("test.txt", test_content).await.unwrap();
@@ -183,7 +189,7 @@ async fn test_read_after_write_consistency() {
 #[tokio::test]
 async fn test_edit_file_with_valid_hash() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let initial = "Hello world";
     tools.write_file("test.txt", initial).await.unwrap();
@@ -207,7 +213,7 @@ Hello universe
 #[tokio::test]
 async fn test_edit_file_with_invalid_hash() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools
         .write_file("test.txt", "current content")
@@ -231,7 +237,7 @@ new content
 #[tokio::test]
 async fn test_edit_file_dry_run() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let initial = "original";
     tools.write_file("test.txt", initial).await.unwrap();
@@ -259,7 +265,7 @@ modified
 #[tokio::test]
 async fn test_delete_existing_file() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("delete_me.txt", "content").await.unwrap();
 
@@ -272,7 +278,7 @@ async fn test_delete_existing_file() {
 #[tokio::test]
 async fn test_move_file_within_dir() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("source.txt", "move me").await.unwrap();
 
@@ -291,7 +297,7 @@ async fn test_move_file_within_dir() {
 #[tokio::test]
 async fn test_copy_file() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("source.txt", "copy me").await.unwrap();
 
@@ -306,7 +312,7 @@ async fn test_copy_file() {
 #[tokio::test]
 async fn test_list_directory() {
     let temp_dir = setup_test_dir().await;
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let entries = tools.list_directory(".").await.unwrap();
 
@@ -318,7 +324,7 @@ async fn test_list_directory() {
 #[tokio::test]
 async fn test_create_directory() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.create_directory("new_dir").await.unwrap();
 
@@ -329,7 +335,7 @@ async fn test_create_directory() {
 #[tokio::test]
 async fn test_exists_true() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("exists.txt", "I exist").await.unwrap();
 
@@ -340,7 +346,7 @@ async fn test_exists_true() {
 #[tokio::test]
 async fn test_is_file_true() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("file.txt", "content").await.unwrap();
 
@@ -351,7 +357,7 @@ async fn test_is_file_true() {
 #[tokio::test]
 async fn test_is_directory_true() {
     let temp_dir = setup_test_dir().await;
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let is_dir = tools.is_directory("subdir").await.unwrap();
     assert!(is_dir);
@@ -364,7 +370,7 @@ async fn test_is_directory_true() {
 #[tokio::test]
 async fn test_find_in_file_single_match() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools
         .write_file("search.txt", "Hello world\nThis is a test\nGoodbye world")
@@ -381,7 +387,7 @@ async fn test_find_in_file_single_match() {
 #[tokio::test]
 async fn test_find_in_file_unicode_context() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let content = format!("{}needle{}", "€".repeat(17), "€".repeat(17));
     tools.write_file("unicode.txt", &content).await.unwrap();
@@ -395,7 +401,7 @@ async fn test_find_in_file_unicode_context() {
 #[tokio::test]
 async fn test_find_in_file_multiple_matches() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools
         .write_file("search.txt", "foo bar\nfoo baz\nfoo qux")
@@ -410,7 +416,7 @@ async fn test_find_in_file_multiple_matches() {
 #[tokio::test]
 async fn test_find_in_file_empty_pattern() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("search.txt", "content").await.unwrap();
 
@@ -421,7 +427,7 @@ async fn test_find_in_file_empty_pattern() {
 #[tokio::test]
 async fn test_find_in_file_no_matches() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("search.txt", "content").await.unwrap();
 
@@ -435,7 +441,7 @@ async fn test_find_in_file_no_matches() {
 #[tokio::test]
 async fn test_find_in_file_empty_file() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("empty.txt", "").await.unwrap();
 
@@ -448,7 +454,7 @@ async fn test_find_in_file_empty_file() {
 #[tokio::test]
 async fn test_diff_files_identical() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("file1.txt", "same content").await.unwrap();
     tools.write_file("file2.txt", "same content").await.unwrap();
@@ -470,7 +476,7 @@ async fn test_diff_files_identical() {
 #[tokio::test]
 async fn test_diff_files_different() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("file1.txt", "line1\nline2").await.unwrap();
     tools
@@ -487,7 +493,7 @@ async fn test_diff_files_different() {
 #[tokio::test]
 async fn test_file_stats() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let content = "test content for stats";
     tools.write_file("stats.txt", content).await.unwrap();
@@ -501,7 +507,7 @@ async fn test_file_stats() {
 #[tokio::test]
 async fn test_file_stats_nonexistent() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let result = tools.file_stats("nonexistent.txt").await;
     assert!(result.is_err());
@@ -512,7 +518,7 @@ async fn test_file_stats_nonexistent() {
 #[tokio::test]
 async fn test_tree_basic() {
     let temp_dir = setup_test_dir().await;
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let tree = tools.tree(".", Some(2)).await.unwrap();
     assert!(!tree.is_file);
@@ -522,7 +528,7 @@ async fn test_tree_basic() {
 #[tokio::test]
 async fn test_tree_max_depth_respected() {
     let temp_dir = setup_test_dir().await;
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let tree = tools.tree(".", Some(1)).await.unwrap();
     assert!(tree.children.is_some());
@@ -532,7 +538,7 @@ async fn test_tree_max_depth_respected() {
 #[tokio::test]
 async fn test_tree_max_depth_capped() {
     let temp_dir = setup_test_dir().await;
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     // Request depth of 100, should be capped at 10
     let tree = tools.tree(".", Some(100)).await.unwrap();
@@ -544,7 +550,7 @@ async fn test_tree_max_depth_capped() {
 #[tokio::test]
 async fn test_batch_read_success() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("file1.txt", "content1").await.unwrap();
     tools.write_file("file2.txt", "content2").await.unwrap();
@@ -565,7 +571,7 @@ async fn test_batch_read_success() {
 #[tokio::test]
 async fn test_batch_read_mixed_results() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("exists.txt", "content").await.unwrap();
 
@@ -588,7 +594,7 @@ async fn test_batch_read_mixed_results() {
 #[tokio::test]
 async fn test_batch_read_empty() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let response = tools.batch_read(vec![]).await.unwrap();
     assert_eq!(response.results.len(), 0);
@@ -600,7 +606,7 @@ async fn test_batch_read_empty() {
 #[tokio::test]
 async fn test_create_and_apply_patch() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let original = "line1\nline2\nline3";
     let modified = "line1\nmodified\nline3";
@@ -623,7 +629,7 @@ async fn test_create_and_apply_patch() {
 #[tokio::test]
 async fn test_workspace_snapshot_is_idempotent() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
     tools.write_file("a.txt", "a").await.unwrap();
 
     let first = tools
@@ -645,7 +651,7 @@ async fn test_workspace_snapshot_is_idempotent() {
 #[tokio::test]
 async fn test_create_patch_no_changes() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let content = "unchanged content";
     tools.write_file("same.txt", content).await.unwrap();
@@ -660,7 +666,7 @@ async fn test_create_patch_no_changes() {
 #[tokio::test]
 async fn test_merge_no_conflicts() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     // Use multi-line content where ours and theirs modify different lines
     let base = "line1\nline2\nline3";
@@ -701,7 +707,7 @@ async fn test_merge_no_conflicts() {
 #[tokio::test]
 async fn test_merge_no_our_changes() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let base = "base content";
     tools.write_file("merge.txt", base).await.unwrap();
@@ -723,7 +729,7 @@ async fn test_merge_no_our_changes() {
 #[tokio::test]
 async fn test_find_in_files() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("file1.txt", "foo content").await.unwrap();
     tools.write_file("file2.txt", "bar content").await.unwrap();
@@ -746,7 +752,7 @@ async fn test_find_in_files() {
 #[tokio::test]
 async fn test_find_in_files_respects_directory_and_glob() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("root.txt", "needle").await.unwrap();
     tools.write_file("subdir/hit.txt", "needle").await.unwrap();
@@ -764,7 +770,7 @@ async fn test_find_in_files_respects_directory_and_glob() {
 #[tokio::test]
 async fn test_find_in_files_empty_pattern() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("file.txt", "content").await.unwrap();
 
@@ -775,7 +781,7 @@ async fn test_find_in_files_empty_pattern() {
 #[tokio::test]
 async fn test_find_in_files_no_matches() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("file.txt", "content").await.unwrap();
 
@@ -789,7 +795,7 @@ async fn test_find_in_files_no_matches() {
 #[tokio::test]
 async fn test_find_and_replace_whole_word_literal() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools
         .write_file("words.txt", "cat scatter cat\nconcatenate cat")
@@ -820,7 +826,7 @@ async fn test_find_and_replace_whole_word_literal() {
 #[tokio::test]
 async fn test_snapshot_and_list() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("snap.txt", "v1").await.unwrap();
     let hash1 = tools
@@ -842,7 +848,7 @@ async fn test_snapshot_and_list() {
 #[tokio::test]
 async fn test_rollback() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     let original = "original content";
     tools.write_file("rollback.txt", original).await.unwrap();
@@ -862,7 +868,7 @@ async fn test_rollback() {
 #[tokio::test]
 async fn test_clear_history() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
 
     tools.write_file("clear.txt", "content").await.unwrap();
     tools.snapshot("clear.txt", None).await.unwrap();
@@ -894,7 +900,7 @@ async fn test_symlink_chain_cannot_escape_workspace() {
     symlink(outside.path(), workspace.path().join("second")).unwrap();
     symlink("second", workspace.path().join("first")).unwrap();
 
-    let tools = FileTools::new(workspace.path());
+    let tools = test_tools(workspace.path());
     assert!(tools.read_file("first/secret.txt").await.is_err());
     assert!(tools.write_file("first/new.txt", "nope").await.is_err());
 }
@@ -912,7 +918,7 @@ async fn test_broken_symlink_is_rejected_for_writes() {
     )
     .unwrap();
 
-    let tools = FileTools::new(workspace.path());
+    let tools = test_tools(workspace.path());
     assert!(tools.write_file("broken", "nope").await.is_err());
 }
 
@@ -925,7 +931,7 @@ async fn test_delete_symlink_removes_link_not_target() {
     std::fs::write(workspace.path().join("target.txt"), "target").unwrap();
     symlink("target.txt", workspace.path().join("link.txt")).unwrap();
 
-    let tools = FileTools::new(workspace.path());
+    let tools = test_tools(workspace.path());
     let result = tools.delete_file("link.txt").await.unwrap();
 
     assert!(result.deleted);
@@ -944,7 +950,7 @@ async fn test_broken_symlink_can_be_deleted() {
     let workspace = TempDir::new().unwrap();
     symlink("missing-target", workspace.path().join("broken")).unwrap();
 
-    let tools = FileTools::new(workspace.path());
+    let tools = test_tools(workspace.path());
     let result = tools.delete_file("broken").await.unwrap();
 
     assert!(result.deleted);
@@ -960,7 +966,7 @@ async fn test_move_symlink_moves_link_not_target() {
     std::fs::write(workspace.path().join("target.txt"), "target").unwrap();
     symlink("target.txt", workspace.path().join("link.txt")).unwrap();
 
-    let tools = FileTools::new(workspace.path());
+    let tools = test_tools(workspace.path());
     tools.move_file("link.txt", "renamed.txt").await.unwrap();
 
     assert!(std::fs::symlink_metadata(workspace.path().join("link.txt")).is_err());
@@ -974,7 +980,7 @@ async fn test_move_symlink_moves_link_not_target() {
 #[tokio::test]
 async fn test_json_set_supports_array_indices() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
     tools
         .write_file("data.json", r#"{"items":[{}]}"#)
         .await
@@ -998,7 +1004,7 @@ async fn test_json_set_supports_array_indices() {
 #[tokio::test]
 async fn test_json_merge_uses_rfc7396_semantics() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
     tools
         .write_file(
             "data.json",
@@ -1027,7 +1033,7 @@ async fn test_json_merge_uses_rfc7396_semantics() {
 #[tokio::test]
 async fn test_json_set_rejects_unclosed_bracket_path() {
     let temp_dir = TempDir::new().unwrap();
-    let tools = FileTools::new(temp_dir.path());
+    let tools = test_tools(temp_dir.path());
     tools.write_file("data.json", "{}").await.unwrap();
 
     let result = tools

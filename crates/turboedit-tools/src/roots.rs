@@ -13,6 +13,16 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use turboedit_core::{Error, Result};
 
+/// Fixed access for a server session. Without a preset the original
+/// command policy and writable filesystem behavior apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccessMode {
+    ReadOnly,
+    ReadWrite,
+    AllowAll,
+}
+
 /// Configuration entry for a named root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedRoot {
@@ -94,6 +104,7 @@ pub struct RootResolver {
     // path outside the lock so `working_dir()` can retain its borrowed API.
     default_root: String,
     default_path: PathBuf,
+    access: Option<AccessMode>,
 }
 
 impl RootResolver {
@@ -110,6 +121,7 @@ impl RootResolver {
             })),
             default_root: "workspace".to_string(),
             default_path: canonical,
+            access: None,
         }
     }
 
@@ -170,7 +182,42 @@ impl RootResolver {
             })),
             default_root: requested_default,
             default_path,
+            access: None,
         })
+    }
+
+    /// Apply a fixed preset to all roots before constructing the toolkits.
+    pub fn with_access(mut self, access: AccessMode) -> Self {
+        self.access = Some(access);
+        self
+    }
+
+    pub fn access(&self) -> Option<AccessMode> {
+        self.access
+    }
+
+    pub(crate) fn read_only(&self) -> bool {
+        self.access == Some(AccessMode::ReadOnly)
+    }
+
+    pub(crate) fn require_write(&self) -> Result<()> {
+        if self.read_only() {
+            return Err(Error::Other("Permission denied: read-only access".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn permits_processes(&self) -> bool {
+        matches!(self.access, None | Some(AccessMode::AllowAll))
+    }
+
+    pub(crate) fn require_processes(&self) -> Result<()> {
+        if !self.permits_processes() {
+            return Err(Error::Other(
+                "Permission denied: this access mode disables commands and Git".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Number of configured roots.

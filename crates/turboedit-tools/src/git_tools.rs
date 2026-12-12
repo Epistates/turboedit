@@ -181,6 +181,7 @@ impl GitTools {
     // -------------------- internal helpers --------------------
 
     async fn run_git(&self, args: &[&str]) -> Result<GitOutput> {
+        self.roots.require_processes()?;
         let working_dir = match &self.selected_root {
             Some(root) => self.roots.resolve_root_selector(root)?.path,
             None => self.working_dir.clone(),
@@ -240,6 +241,7 @@ impl GitTools {
         operation: &str,
         args: &[String],
     ) -> Result<()> {
+        self.roots.require_processes()?;
         let action = Action::GitWrite {
             operation: operation.to_string(),
             args: args.to_vec(),

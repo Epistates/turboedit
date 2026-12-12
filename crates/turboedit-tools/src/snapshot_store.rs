@@ -23,9 +23,16 @@ use turboedit_core::{Error, Result, SnapshotInfo, compute_hash};
 #[derive(Clone)]
 pub struct SnapshotStore {
     conn: Arc<std::sync::Mutex<Connection>>,
+    // Dropped after the connection, including clones used by blocking tasks.
+    lease: Option<Arc<std::fs::File>>,
 }
 
 impl SnapshotStore {
+    pub(crate) fn with_lease(mut self, lease: std::fs::File) -> Self {
+        self.lease = Some(Arc::new(lease));
+        self
+    }
+
     /// Create or open a snapshot database.
     pub fn new(db_path: &Path, wal_mode: bool) -> Result<Self> {
         #[cfg(unix)]
@@ -66,6 +73,7 @@ impl SnapshotStore {
         Self::create_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(std::sync::Mutex::new(conn)),
+            lease: None,
         })
     }
 
@@ -76,6 +84,7 @@ impl SnapshotStore {
         Self::create_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(std::sync::Mutex::new(conn)),
+            lease: None,
         })
     }
 
