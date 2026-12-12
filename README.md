@@ -36,6 +36,14 @@ written.
   elicitation prompt.
 - **Three transports** — stdio, HTTP, and HTTP with a WebSocket endpoint.
 
+## Workspace crates
+
+| Crate | Use it to |
+| --- | --- |
+| [turboedit-core](crates/turboedit-core/README.md) | Parse edits, preview diffs and reconcile text in memory. |
+| [turboedit-tools](crates/turboedit-tools/README.md) | Embed filesystem operations, access controls and snapshot storage in Rust. |
+| [turboedit-server](crates/turboedit-server/README.md) | Install the CLI and connect an MCP client. |
+
 ## Installation
 
 ### Requirements
@@ -603,6 +611,9 @@ An edit request contains one or more blocks:
     new text
     >>>>>>> REPLACE
 ```
+
+Send plain blocks when possible. The parser also accepts JSON-wrapped
+edits and can recover escaped newlines in single-line payloads.
 
 Matching is byte-accurate, including CRLF files and Unicode content. The
 fallback order is exact, indentation-normalized, whitespace-normalized, then

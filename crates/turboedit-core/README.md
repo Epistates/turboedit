@@ -31,24 +31,26 @@ turboedit-core = "0.4"
 ```rust
 use turboedit_core::EditEngine;
 
-let engine = EditEngine::new();
-let content = "Hello world";
-let edits = concat!(
-    "<<<<<<< SEARCH\n",
-    "Hello world\n",
-    "=======\n",
-    "Hello universe\n",
-    ">>>>>>> REPLACE",
-);
+fn main() -> turboedit_core::Result<()> {
+    let engine = EditEngine::new();
+    let content = "Hello world";
+    let edits = concat!(
+        "<<<<<<< SEARCH\n",
+        "Hello world\n",
+        "=======\n",
+        "Hello universe\n",
+        ">>>>>>> REPLACE",
+    );
 
-let blocks = engine.parse_blocks(edits)?;
-let (modified_content, warnings, strategies) =
-    engine.apply_blocks(content, &blocks)?;
+    let blocks = engine.parse_blocks(edits)?;
+    let (modified_content, warnings, strategies) =
+        engine.apply_blocks(content, &blocks)?;
 
-assert_eq!(modified_content, "Hello universe");
-assert!(warnings.is_empty());
-assert_eq!(strategies.len(), 1);
-# Ok::<(), turboedit_core::Error>(())
+    assert_eq!(modified_content, "Hello universe");
+    assert!(warnings.is_empty());
+    assert_eq!(strategies.len(), 1);
+    Ok(())
+}
 ```
 
 ## Metadata And Persistence
@@ -60,22 +62,24 @@ exact content that was validated.
 ```rust
 use turboedit_core::EditEngine;
 
-let engine = EditEngine::new();
-let content = "Original";
-let edits = concat!(
-    "<<<<<<< SEARCH\n",
-    "Original\n",
-    "=======\n",
-    "Updated\n",
-    ">>>>>>> REPLACE",
-);
-let blocks = engine.parse_blocks(edits)?;
-let (result, new_content) =
-    engine.apply_edits_with_content(content, &blocks, false)?;
+fn main() -> turboedit_core::Result<()> {
+    let engine = EditEngine::new();
+    let content = "Original";
+    let edits = concat!(
+        "<<<<<<< SEARCH\n",
+        "Original\n",
+        "=======\n",
+        "Updated\n",
+        ">>>>>>> REPLACE",
+    );
+    let blocks = engine.parse_blocks(edits)?;
+    let (result, new_content) =
+        engine.apply_edits_with_content(content, &blocks, false)?;
 
-assert!(result.success);
-assert_eq!(turboedit_core::compute_hash(&new_content), result.new_hash);
-# Ok::<(), turboedit_core::Error>(())
+    assert!(result.success);
+    assert_eq!(turboedit_core::compute_hash(&new_content), result.new_hash);
+    Ok(())
+}
 ```
 
 A dry run generates a preview without returning new content to persist:
@@ -83,21 +87,23 @@ A dry run generates a preview without returning new content to persist:
 ```rust
 use turboedit_core::EditEngine;
 
-let engine = EditEngine::new();
-let content = "Original";
-let edits = concat!(
-    "<<<<<<< SEARCH\n",
-    "Original\n",
-    "=======\n",
-    "Updated\n",
-    ">>>>>>> REPLACE",
-);
-let blocks = engine.parse_blocks(edits)?;
-let result = engine.apply_edits(content, &blocks, true)?;
-if let Some(diff) = result.diff_preview {
-    println!("{diff}");
+fn main() -> turboedit_core::Result<()> {
+    let engine = EditEngine::new();
+    let content = "Original";
+    let edits = concat!(
+        "<<<<<<< SEARCH\n",
+        "Original\n",
+        "=======\n",
+        "Updated\n",
+        ">>>>>>> REPLACE",
+    );
+    let blocks = engine.parse_blocks(edits)?;
+    let result = engine.apply_edits(content, &blocks, true)?;
+    if let Some(diff) = result.diff_preview {
+        println!("{diff}");
+    }
+    Ok(())
 }
-# Ok::<(), turboedit_core::Error>(())
 ```
 
 ## Matching Behavior
@@ -149,6 +155,27 @@ For exact-only matching, set `enable_fuzzy_matching`,
 Multiple blocks are applied sequentially, so later blocks see earlier edits.
 Include enough surrounding context to make each search unique.
 
+The parser accepts JSON wrappers such as an object with an `edits` string.
+It also tolerates variations in marker width and escaped newlines in
+single-line payloads. Prefer plain blocks when generating edits directly.
+
+## Insert lines
+
+When the insertion point is known, `insert_at_line` inserts before a
+one-based line number. Use the line count plus one to append. The engine
+adapts the insertion to the existing line endings.
+
+```rust
+use turboedit_core::EditEngine;
+
+fn main() -> turboedit_core::Result<()> {
+    let engine = EditEngine::new();
+    let updated = engine.insert_at_line("first\r\nlast\r\n", 2, "middle")?;
+    assert_eq!(updated, "first\r\nmiddle\r\nlast\r\n");
+    Ok(())
+}
+```
+
 ## Hashing
 
 ```rust
@@ -173,7 +200,7 @@ callers should review the merged text and run tests.
 
 ## Errors
 
-The main error type includes:
+The main error type includes these variants.
 
 - `ParseError { reason }`
 - `SearchNotFound(String)`
@@ -184,6 +211,7 @@ The main error type includes:
 - `SnapshotNotFound(String)`
 - `InvalidInput { message }`
 - `Io(std::io::Error)`
+- `Other(String)`
 - `External(...)` for protocol-layer control flow
 
 Match failures retain their typed variants so MCP and CLI callers can give
