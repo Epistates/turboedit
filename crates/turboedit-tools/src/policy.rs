@@ -312,7 +312,7 @@ impl PolicyEngine {
 
         if config.denylist.iter().any(|d| d == &key) {
             return Ok(PermissionDecision::Deny(format!(
-                "`{}` is on the denylist; use a typed turboedit tool instead",
+                "`{}` is on the denylist; use a typed turboedit tool instead.                  Inspect the effective policy with health_check or get_policy.",
                 key
             )));
         }
@@ -324,7 +324,7 @@ impl PolicyEngine {
         match config.default {
             DefaultPolicy::Allow => Ok(PermissionDecision::Allow),
             DefaultPolicy::Deny => Ok(PermissionDecision::Deny(format!(
-                "`{}` is not on the allowlist and the default policy is `deny`",
+                "`{}` is not on the allowlist and the default policy is `deny`.                  Add it to the allowlist or change the default policy;                  inspect the effective policy with health_check or get_policy.",
                 key
             ))),
             DefaultPolicy::Elicit => self.elicit(ctx, action).await,
@@ -341,9 +341,11 @@ impl PolicyEngine {
         action: &Action,
     ) -> Result<PermissionDecision, McpError> {
         let Some(ctx) = ctx else {
-            return Ok(PermissionDecision::Deny(
-                "No session available for permission elicitation; configure allowlist or set --auto-approve".into(),
-            ));
+            return Ok(PermissionDecision::Deny(format!(
+                "`{}` is not on the allowlist and this session cannot prompt for                  approval (the MCP client did not provide elicitation). Add `{}`                  to the policy allowlist, change the default policy, or restart                  the server with --auto-approve. Inspect the effective policy                  with health_check or get_policy.",
+                action.key(),
+                action.key()
+            )));
         };
 
         let schema = serde_json::json!({
@@ -371,10 +373,10 @@ impl PolicyEngine {
             match tokio::time::timeout(Duration::from_secs(timeout_secs), elicit).await {
                 Ok(result) => result,
                 Err(_) => {
-                    return Ok(PermissionDecision::Deny(
-                        "Permission request timed out; configure allowlist or --auto-approve"
-                            .into(),
-                    ));
+                    return Ok(PermissionDecision::Deny(format!(
+                        "Permission request for `{}` timed out waiting for user                          approval. Add it to the policy allowlist, change the                          default policy, or restart with --auto-approve.                          Inspect the effective policy with health_check or get_policy.",
+                        action.key()
+                    )));
                 }
             }
         };
@@ -398,8 +400,10 @@ impl PolicyEngine {
             },
             Err(McpError::InputRequired) => Err(McpError::InputRequired),
             Err(e) => Ok(PermissionDecision::Deny(format!(
-                "Permission request failed: {}; configure allowlist or --auto-approve",
-                e
+                "Permission request for `{}` failed: {}. The MCP client likely                  did not advertise the `elicitation` capability. Add `{}` to the                  policy allowlist, change the default policy, or restart with                  --auto-approve. Inspect the effective policy with health_check or get_policy.",
+                action.key(),
+                e,
+                action.key()
             ))),
         }
     }

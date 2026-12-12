@@ -16,9 +16,10 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use turboedit_tools::{
-    BulkOperationOptions, ExecOptions, FileTools, FindAndReplaceOptions, GitCommitOptions,
-    GitDiffOptions, GitResetMode, GitResetOptions, GitStashAction, GitStashOptions,
-    ListFilesOptions, McpTools, PolicyConfig, ProtocolResult,
+    BulkOperationOptions, ExecOptions, FileTools, FileToolsConfig, FindAndReplaceOptions,
+    GitCommitOptions, GitDiffOptions, GitResetMode, GitResetOptions, GitStashAction,
+    GitStashOptions, ListFilesOptions, McpTools, NamedRoot, PolicyConfig, ProtocolResult,
+    RootResolver,
 };
 
 /// Top-level CLI entry point.
@@ -35,9 +36,28 @@ use turboedit_tools::{
             to see the full list."
 )]
 pub struct Cli {
-    /// Working directory for all operations. Defaults to the current dir.
+    /// Default working directory. With `--root`, this is exposed as the
+    /// `workspace` root.
     #[arg(short, long, global = true, env = "TURBOEDIT_WORKING_DIR")]
     pub working_dir: Option<PathBuf>,
+
+    /// Additional named filesystem root (`NAME=PATH`). Repeat for multiple
+    /// folders. Paths can be addressed as `@NAME/relative/path`.
+    #[arg(long = "root", value_name = "NAME=PATH", global = true, action = clap::ArgAction::Append)]
+    pub roots: Vec<String>,
+
+    /// Root used for paths without an explicit `@NAME` prefix.
+    #[arg(long, global = true, env = "TURBOEDIT_DEFAULT_ROOT")]
+    pub default_root: Option<String>,
+
+    /// Allow the MCP `turboedit__add_root` tool to add folders at runtime.
+    /// Additions still require interactive user approval.
+    #[arg(long, global = true, env = "TURBOEDIT_ALLOW_RUNTIME_ROOTS")]
+    pub allow_runtime_roots: bool,
+
+    /// Expose separate MCP tools for each operation in serve and list-tools.
+    #[arg(long, global = true)]
+    pub legacy_tools: bool,
 
     /// Output format for direct tool invocations.
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Json)]
@@ -47,6 +67,10 @@ pub struct Cli {
     /// (CI, scripts you wrote yourself).
     #[arg(long, global = true, env = "TURBOEDIT_AUTO_APPROVE")]
     pub auto_approve: bool,
+
+    /// Deny exec, Git writes and real bulk moves/deletes. File editing remains enabled.
+    #[arg(long, global = true, conflicts_with = "auto_approve")]
+    pub strict_policy: bool,
 
     /// Log level (trace, debug, info, warn, error). Logs go to stderr.
     #[arg(long, global = true, default_value = "warn")]
@@ -104,6 +128,9 @@ pub enum Command {
         /// Inline content (overridden by --from-file).
         #[arg(long)]
         content: Option<String>,
+        /// Preview the unified diff without writing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Apply SEARCH/REPLACE blocks to a file.
     Edit {
@@ -113,6 +140,22 @@ pub enum Command {
         edits_file: Option<String>,
         #[arg(long)]
         edits: Option<String>,
+        #[arg(long)]
+        expected_hash: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Insert text before a 1-indexed line.
+    InsertLines {
+        path: String,
+        /// 1-indexed line to insert before; use line_count + 1 to append.
+        #[arg(long)]
+        line: usize,
+        /// Text to insert. Use `--from-file PATH` or `-` for stdin.
+        #[arg(long)]
+        from_file: Option<String>,
+        #[arg(long)]
+        content: Option<String>,
         #[arg(long)]
         expected_hash: Option<String>,
         #[arg(long)]
@@ -240,14 +283,24 @@ pub enum Command {
     // --- diagnostics ---
     /// Health check (config, snapshot store, capabilities, policy).
     Health,
+    /// Effective permission policy.
+    GetPolicy,
     /// Print working directory info.
     Cwd,
     /// Print all available tools as JSON.
     ListTools,
 }
 
-#[derive(Args, Debug)]
+#[derive(Parser, Debug)]
 pub struct ServeArgs {
+    /// Run natively (including inside an existing VM) or in an isolated Docker checkout of HEAD.
+    #[arg(
+        long,
+        value_enum,
+        default_value = "native",
+        env = "TURBOEDIT_ISOLATION"
+    )]
+    pub isolation: crate::isolation::Isolation,
     /// Transport mode (stdio | http | websocket).
     #[arg(short, long, default_value = "stdio")]
     pub transport: String,
@@ -416,30 +469,64 @@ pub enum JsonCommand {
 // =====================================================================
 
 pub async fn run(cli: Cli) -> ExitCode {
-    let working_dir = cli
-        .working_dir
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
+    let roots = match root_resolver_from_cli(&cli) {
+        Ok(roots) => roots,
+        Err(error) => {
+            eprintln!("turboedit: {error}");
+            return ExitCode::from(2);
+        }
+    };
 
-    let mut policy_cfg = PolicyConfig::default();
-    if cli.auto_approve {
-        policy_cfg.auto_approve = true;
-    }
+    let policy_cfg = if cli.strict_policy {
+        PolicyConfig {
+            default: turboedit_tools::DefaultPolicy::Deny,
+            allowlist: Vec::new(),
+            ..PolicyConfig::default()
+        }
+    } else {
+        PolicyConfig {
+            auto_approve: cli.auto_approve,
+            ..PolicyConfig::default()
+        }
+    };
 
     // serve subcommand short-circuits — runs the MCP server
     if matches!(&cli.command, None | Some(Command::Serve(_))) {
         let serve_args = match cli.command {
             Some(Command::Serve(a)) => a,
-            _ => ServeArgs {
-                transport: "stdio".into(),
-                port: 3000,
-                bind: "127.0.0.1".into(),
-                enable_metrics: false,
+            _ => match ServeArgs::try_parse_from(["serve"]) {
+                Ok(args) => args,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::from(2);
+                }
             },
         };
-        return match crate::server_runtime::run(working_dir, policy_cfg, serve_args, &cli.log_level)
-            .await
+        if serve_args.isolation == crate::isolation::Isolation::Docker {
+            return match crate::isolation::run(
+                &roots,
+                &serve_args,
+                cli.legacy_tools,
+                cli.allow_runtime_roots,
+                &policy_cfg,
+                &cli.log_level,
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("turboedit: {error:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        return match crate::server_runtime::run(
+            roots,
+            cli.allow_runtime_roots,
+            policy_cfg,
+            serve_args,
+            cli.legacy_tools,
+            &cli.log_level,
+        )
+        .await
         {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -452,33 +539,69 @@ pub async fn run(cli: Cli) -> ExitCode {
     // Direct tool invocation — initialise logger to stderr and dispatch.
     init_cli_logger(&cli.log_level);
 
-    let command = cli.command.unwrap();
+    let command = match cli.command {
+        Some(command) => command,
+        None => return ExitCode::SUCCESS,
+    };
     if matches!(command, Command::ListTools) {
-        let result = list_tools_json(&working_dir).await;
+        let result = list_tools_json_with_roots(roots, cli.legacy_tools).await;
         return emit(result, cli.format);
     }
 
-    let tools = build_tools(&working_dir, policy_cfg);
+    let tools = build_tools_with_roots(roots, policy_cfg);
     let result = dispatch(&tools, command).await;
     emit(result, cli.format)
 }
 
-fn build_tools(working_dir: &std::path::Path, policy: PolicyConfig) -> McpTools {
-    let file_tools = FileTools::new(working_dir);
+fn build_tools_with_roots(roots: RootResolver, policy: PolicyConfig) -> McpTools {
+    let file_tools = FileTools::with_resolver(roots, FileToolsConfig::default());
     McpTools::with_policy(file_tools, policy)
 }
 
+fn root_resolver_from_cli(cli: &Cli) -> std::result::Result<RootResolver, String> {
+    let mut roots = cli
+        .roots
+        .iter()
+        .map(|spec| NamedRoot::parse_spec(spec))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let has_explicit_working_dir = cli.working_dir.is_some();
+    if let Some(working_dir) = &cli.working_dir {
+        if roots.iter().any(|root| root.name == "workspace") {
+            return Err(
+                "`workspace` is reserved when --working-dir is also supplied; choose another --root name"
+                    .to_string(),
+            );
+        }
+        roots.push(NamedRoot::new("workspace", working_dir));
+    }
+
+    if roots.is_empty() {
+        let cwd = std::env::current_dir()
+            .map_err(|error| format!("failed to determine current directory: {error}"))?;
+        roots.push(NamedRoot::new("workspace", cwd));
+    }
+
+    let default_root = cli.default_root.clone().or_else(|| {
+        if has_explicit_working_dir {
+            Some("workspace".to_string())
+        } else {
+            None
+        }
+    });
+
+    RootResolver::new(roots, default_root).map_err(|error| error.to_string())
+}
+
 fn init_cli_logger(level: &str) {
-    use simple_logger::SimpleLogger;
-    let level = match level {
-        "trace" => log::LevelFilter::Trace,
-        "debug" => log::LevelFilter::Debug,
-        "info" => log::LevelFilter::Info,
-        "warn" => log::LevelFilter::Warn,
-        "error" => log::LevelFilter::Error,
-        _ => log::LevelFilter::Warn,
-    };
-    let _ = SimpleLogger::new().with_level(level).init();
+    use tracing_subscriber::{EnvFilter, fmt};
+
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("warn")));
+    let _ = fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::Value> {
@@ -495,9 +618,10 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
             path,
             from_file,
             content,
+            dry_run,
         } => {
             let body = read_text_input(from_file, content, "content")?;
-            tools.write_file(path, body).await
+            tools.write_file(path, body, dry_run).await
         }
         C::Edit {
             path,
@@ -508,6 +632,19 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
         } => {
             let body = read_text_input(edits_file, edits, "edits")?;
             tools.edit_file(path, body, expected_hash, dry_run).await
+        }
+        C::InsertLines {
+            path,
+            line,
+            from_file,
+            content,
+            expected_hash,
+            dry_run,
+        } => {
+            let body = read_text_input(from_file, content, "content")?;
+            tools
+                .insert_lines(path, line, body, expected_hash, dry_run)
+                .await
         }
         C::Delete { path } => tools.delete_file(path).await,
         C::Move { from, to } => tools.move_file(from, to).await,
@@ -633,6 +770,7 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
 
         // diagnostics
         C::Health => tools.health_check().await,
+        C::GetPolicy => tools.get_policy().await,
         C::Cwd => tools.get_working_dir().await,
         C::ListTools => unreachable!("ListTools is handled before tool dispatch"),
     }
@@ -772,10 +910,21 @@ fn box_str(msg: &str) -> Box<dyn std::error::Error + Send + Sync> {
     Box::<dyn std::error::Error + Send + Sync>::from(msg.to_string())
 }
 
+#[cfg(test)]
 async fn list_tools_json(working_dir: &std::path::Path) -> ProtocolResult<serde_json::Value> {
+    list_tools_json_with_roots(RootResolver::single(working_dir), true).await
+}
+
+async fn list_tools_json_with_roots(
+    roots: RootResolver,
+    legacy: bool,
+) -> ProtocolResult<serde_json::Value> {
     use turbomcp::prelude::{ListToolsContext, RequestContext, WithTools, neutral};
 
-    let server = crate::tools::TurboEditServer::ephemeral(working_dir);
+    let server = crate::tools::TurboEditServer::ephemeral_with_root_resolver(roots)
+        .catalog(legacy)
+        .await
+        .map_err(|e| box_str(&format!("catalog: {e}")))?;
     let ctx = ListToolsContext::new(RequestContext::default());
     let listed = server
         .list_tools(&ctx, neutral::ListParams::new())
@@ -800,6 +949,7 @@ async fn list_tools_json(working_dir: &std::path::Path) -> ProtocolResult<serde_
 fn emit(result: ProtocolResult<serde_json::Value>, fmt: OutputFormat) -> ExitCode {
     match result {
         Ok(v) => {
+            let failed = v.get("success").is_some_and(|ok| ok == false);
             let payload = match fmt {
                 OutputFormat::Json => serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()),
                 OutputFormat::Pretty => {
@@ -811,7 +961,11 @@ fn emit(result: ProtocolResult<serde_json::Value>, fmt: OutputFormat) -> ExitCod
                 }
             };
             println!("{}", payload);
-            ExitCode::SUCCESS
+            if failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             let body = serde_json::json!({
@@ -831,6 +985,42 @@ fn emit(result: ProtocolResult<serde_json::Value>, fmt: OutputFormat) -> ExitCod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_named_root_is_the_default_without_working_dir() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let cli = Cli::parse_from([
+            "turboedit",
+            "--root",
+            &format!("first={}", first.path().display()),
+            "--root",
+            &format!("second={}", second.path().display()),
+            "read",
+            "file.txt",
+        ]);
+        let roots = root_resolver_from_cli(&cli).unwrap();
+        assert_eq!(roots.default_root_name(), "first");
+        assert_eq!(roots.list()[0].name, "first");
+    }
+
+    #[test]
+    fn working_dir_is_the_workspace_default_with_named_roots() {
+        let workspace = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let cli = Cli::parse_from([
+            "turboedit",
+            "--working-dir",
+            workspace.path().to_str().unwrap(),
+            "--root",
+            &format!("other={}", other.path().display()),
+            "read",
+            "file.txt",
+        ]);
+        let roots = root_resolver_from_cli(&cli).unwrap();
+        assert_eq!(roots.default_root_name(), "workspace");
+        assert_eq!(roots.list()[0].name, "workspace");
+    }
 
     #[tokio::test]
     async fn list_tools_matches_the_mcp_server_catalog() {
@@ -853,6 +1043,7 @@ mod tests {
         names.sort();
 
         let mut expected = vec![
+            "add_root",
             "apply_patch",
             "batch_edit",
             "batch_read",
@@ -877,6 +1068,7 @@ mod tests {
             "find_in_files",
             "find_large_files",
             "get_working_directory",
+            "get_policy",
             "git_add",
             "git_blame",
             "git_branch_create",
@@ -892,6 +1084,7 @@ mod tests {
             "git_status",
             "head",
             "health_check",
+            "insert_lines",
             "is_directory",
             "is_file",
             "json_get",
@@ -899,6 +1092,7 @@ mod tests {
             "json_set",
             "list_directory",
             "list_files_recursive",
+            "list_roots",
             "list_snapshots",
             "list_workspace_snapshots",
             "merge_file",
@@ -917,7 +1111,22 @@ mod tests {
         ];
         expected.sort_unstable();
 
-        assert_eq!(catalog["count"], 61);
+        assert_eq!(catalog["count"], expected.len());
         assert_eq!(names, expected);
+    }
+
+    #[tokio::test]
+    async fn bulk_tools_expose_top_level_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = list_tools_json(dir.path()).await.unwrap();
+        let tools = catalog["tools"].as_array().unwrap();
+
+        for name in ["turboedit__bulk_delete", "turboedit__bulk_move"] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            assert_eq!(
+                tool["input_schema"]["properties"]["dry_run"]["type"],
+                serde_json::json!(["boolean", "null"])
+            );
+        }
     }
 }

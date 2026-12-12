@@ -16,12 +16,13 @@ pub mod mcp_tools;
 pub mod metrics;
 pub mod policy;
 pub mod response;
+pub mod roots;
 pub mod semantic;
 pub mod snapshot_store;
 
 pub use command_tools::{
     CommandTools, DEFAULT_EXEC_TIMEOUT_SECS, DEFAULT_OUTPUT_CAP_BYTES, EnvInfo, ExecOptions,
-    ExecResult, MAX_EXEC_TIMEOUT_SECS, MAX_OUTPUT_CAP_BYTES, WhichResult,
+    ExecOptionsArg, ExecResult, MAX_EXEC_TIMEOUT_SECS, MAX_OUTPUT_CAP_BYTES, WhichResult,
 };
 pub use file_tools::{
     // Result types
@@ -75,6 +76,7 @@ pub use policy::{
     PolicyEngine,
 };
 pub use response::StandardResponse;
+pub use roots::{NamedRoot, ResolvedRootPath, RootInfo, RootResolver};
 pub use semantic::{Language, SemanticEngine, SemanticItem};
 pub use turboedit_core::{
     ConflictRegion, EditConfig, EditEngine, EditResult, MatchStrategy,

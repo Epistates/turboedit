@@ -15,10 +15,12 @@ use crate::git_tools::{
 };
 use crate::policy::{Action, McpProtocolError, PermissionDecision, PolicyConfig, PolicyEngine};
 use crate::response::StandardResponse;
+use crate::roots::RootInfo;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use turboedit_core::{Error, compute_hash};
+use turbomcp::neutral::{ElicitAction, ElicitParams};
 use turbomcp::prelude::CallToolContext;
 
 /// Protocol result type for MCP compatibility
@@ -28,7 +30,16 @@ pub type ProtocolResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>
 fn wrap_response<T: serde::Serialize>(
     response: StandardResponse<T>,
 ) -> ProtocolResult<serde_json::Value> {
-    Ok(serde_json::to_value(response)?)
+    let mut value = serde_json::to_value(response)?;
+    // Some tools return structured failure details in an otherwise valid response.
+    let data = &value["data"];
+    if data["success"] == false
+        || data["summary"]["failed"].as_u64().is_some_and(|n| n > 0)
+        || (value["operation"] == "exec" && data["exit_code"] != 0)
+    {
+        value["success"] = false.into();
+    }
+    Ok(value)
 }
 
 /// Helper to convert Error to protocol error
@@ -57,8 +68,9 @@ impl McpTools {
     /// Create with a specific policy configuration.
     pub fn with_policy(tools: FileTools, policy_cfg: PolicyConfig) -> Self {
         let policy = Arc::new(PolicyEngine::new(policy_cfg));
-        let commands = CommandTools::new(tools.working_dir(), policy.clone());
-        let git = GitTools::new(tools.working_dir(), policy.clone());
+        let roots = tools.root_resolver().clone();
+        let commands = CommandTools::with_roots(roots.clone(), policy.clone());
+        let git = GitTools::with_roots(roots, policy.clone());
         Self {
             tools: Arc::new(tools),
             commands,
@@ -97,6 +109,169 @@ impl McpTools {
         self.tools.working_dir_string()
     }
 
+    /// Clone the toolkit with git operations scoped to one root.
+    pub fn for_root(&self, root: &str) -> ProtocolResult<Self> {
+        let mut clone = self.clone();
+        clone.git = self.git.for_root(root).map_err(protocol_err)?;
+        Ok(clone)
+    }
+
+    /// List configured roots.
+    pub fn list_roots(&self) -> Vec<RootInfo> {
+        self.tools.roots()
+    }
+
+    /// Add a root when the operator enabled runtime root management.
+    pub fn add_root(&self, name: String, path: String) -> ProtocolResult<RootInfo> {
+        if !self.tools.config().allow_runtime_roots {
+            return Err(protocol_err(Error::InvalidInput {
+                message:
+                    "Runtime root management is disabled; start the server with --allow-runtime-roots"
+                        .to_string(),
+            }));
+        }
+        if !Path::new(&path).is_absolute() {
+            return Err(protocol_err(Error::InvalidInput {
+                message: "Runtime root paths must be absolute".to_string(),
+            }));
+        }
+        self.tools
+            .root_resolver()
+            .validate_new_root_name(&name)
+            .map_err(protocol_err)?;
+        self.tools.add_root(name, path).map_err(protocol_err)
+    }
+
+    /// Ask the user through MCP elicitation to add a root. No filesystem
+    /// access is expanded until the user accepts.
+    pub async fn elicit_add_root(
+        &self,
+        ctx: &CallToolContext,
+        name: String,
+        path: Option<String>,
+    ) -> ProtocolResult<RootInfo> {
+        if !self.tools.config().allow_runtime_roots {
+            return Err(protocol_err(Error::InvalidInput {
+                message:
+                    "Runtime root management is disabled; start the server with --allow-runtime-roots"
+                        .to_string(),
+            }));
+        }
+        self.tools
+            .root_resolver()
+            .validate_new_root_name(&name)
+            .map_err(protocol_err)?;
+
+        let canonical = match path {
+            Some(path) => {
+                if !Path::new(&path).is_absolute() {
+                    return Err(protocol_err(Error::InvalidInput {
+                        message: "Runtime root paths must be absolute".to_string(),
+                    }));
+                }
+                crate::roots::RootResolver::canonicalize_directory(&name, Path::new(&path))
+                    .map_err(protocol_err)?
+            }
+            None => {
+                let entered = self.elicit_root_path(ctx, &name).await?;
+                if !Path::new(&entered).is_absolute() {
+                    return Err(protocol_err(Error::InvalidInput {
+                        message: "Runtime root paths must be absolute".to_string(),
+                    }));
+                }
+                crate::roots::RootResolver::canonicalize_directory(&name, Path::new(&entered))
+                    .map_err(protocol_err)?
+            }
+        };
+
+        if !self.confirm_add_root(ctx, &name, &canonical).await? {
+            return Err(protocol_err(Error::InvalidInput {
+                message: "User did not approve adding the filesystem root".to_string(),
+            }));
+        }
+
+        self.tools
+            .add_approved_root(name, &canonical)
+            .map_err(protocol_err)
+    }
+
+    async fn elicit_root_path(&self, ctx: &CallToolContext, name: &str) -> ProtocolResult<String> {
+        let message = format!(
+            "Choose a local directory for TurboEdit root `{name}`. The server receives only the path you enter."
+        );
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "title": "Directory path",
+                    "description": "Absolute path to a directory on the TurboEdit host"
+                }
+            },
+            "required": ["path"]
+        });
+        let outcome = ctx
+            .client
+            .elicit("turboedit.add_root", ElicitParams::new(message, schema))
+            .await
+            .map_err(|error| {
+                Box::new(McpProtocolError(error)) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+
+        let path = match outcome.action {
+            ElicitAction::Accept => outcome
+                .content
+                .get("path")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string),
+            ElicitAction::Decline | ElicitAction::Cancel => None,
+        };
+        path.ok_or_else(|| {
+            protocol_err(Error::InvalidInput {
+                message: "User did not approve adding the filesystem root".to_string(),
+            })
+        })
+    }
+
+    async fn confirm_add_root(
+        &self,
+        ctx: &CallToolContext,
+        name: &str,
+        canonical: &Path,
+    ) -> ProtocolResult<bool> {
+        let message = format!(
+            "TurboEdit requests access to filesystem root `{name}` at `{}`. Approve?",
+            canonical.display()
+        );
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "approve": {
+                    "type": "boolean",
+                    "title": "Approve",
+                    "description": "Allow this directory to be added as a TurboEdit root?"
+                }
+            },
+            "required": ["approve"]
+        });
+        let outcome = ctx
+            .client
+            .elicit("turboedit.add_root", ElicitParams::new(message, schema))
+            .await
+            .map_err(|error| {
+                Box::new(McpProtocolError(error)) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+
+        Ok(matches!(&outcome.action, ElicitAction::Accept)
+            && outcome
+                .content
+                .get("approve")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false))
+    }
+
     // ==================== Core File Operations ====================
 
     /// Read file with hash for conflict detection
@@ -124,25 +299,107 @@ impl McpTools {
         }
     }
 
-    /// Write file with automatic directory creation
+    /// Write file with automatic directory creation.
+    ///
+    /// Overwrites are recoverable: when the destination exists, its current
+    /// content is saved to the snapshot store before writing. Pass
+    /// `dry_run = true` to preview the unified diff without touching disk.
     pub async fn write_file(
         &self,
         path: String,
         content: String,
+        dry_run: bool,
     ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
-        match self.tools.write_file(&path, &content).await {
-            Ok(_) => {
-                let hash = compute_hash(&content);
-                wrap_response(StandardResponse::success(
+        self.tools
+            .check_write_size(content.len())
+            .map_err(protocol_err)?;
+        let previous = match self.tools.read_file(&path).await {
+            Ok(content) => Some(content),
+            Err(Error::FileNotFound(_)) => None,
+            Err(e) => return Err(protocol_err(e)),
+        };
+        let previous_hash = previous.as_deref().map(compute_hash);
+        let new_hash = compute_hash(&content);
+        let diff_preview = if dry_run {
+            previous
+                .as_deref()
+                .map(|old| diffy::create_patch(old, &content).to_string())
+        } else {
+            None
+        };
+
+        if dry_run {
+            return wrap_response(
+                StandardResponse::success(
                     "write_file",
                     serde_json::json!({
                         "path": path,
-                        "hash": hash,
-                        "bytes_written": content.len()
+                        "hash": new_hash,
+                        "bytes_written": content.len(),
+                        "dry_run": true,
+                        "overwritten_existing": previous.is_some(),
+                        "previous_hash": previous_hash,
+                        "diff_preview": diff_preview,
+                        "rollback_hint": "Dry run only: no file was written. Call write_file with dry_run=false to apply."
                     }),
                     start,
-                ))
+                )
+                .with_next_steps(vec!["write_file".to_string()]),
+            );
+        }
+
+        let (snapshot_hash, snapshot_error) = match previous.as_ref() {
+            Some(_) => match self
+                .tools
+                .snapshot(&path, Some("Before write_file overwrite".to_string()))
+                .await
+            {
+                Ok(hash) => (Some(hash), None),
+                Err(error) => (None, Some(error.to_string())),
+            },
+            None => (None, None),
+        };
+
+        match self.tools.write_file(&path, &content).await {
+            Ok(_) => {
+                let rollback_hint = match (&snapshot_hash, &snapshot_error) {
+                    (Some(hash), _) => format!(
+                        "Previous content saved as snapshot {}. Call rollback with this hash to undo.",
+                        hash
+                    ),
+                    (None, Some(error)) => format!(
+                        "Previous content could not be snapshotted ({}); the overwrite proceeded without an automatic rollback point.",
+                        error
+                    ),
+                    (None, None) => {
+                        "New file written; there was no previous content to snapshot.".to_string()
+                    }
+                };
+                let mut response = StandardResponse::success(
+                    "write_file",
+                    serde_json::json!({
+                        "path": path,
+                        "hash": new_hash,
+                        "bytes_written": content.len(),
+                        "dry_run": false,
+                        "overwritten_existing": previous.is_some(),
+                        "previous_hash": previous_hash,
+                        "snapshot_hash": snapshot_hash,
+                        "snapshot_error": snapshot_error,
+                        "rollback_hint": rollback_hint
+                    }),
+                    start,
+                );
+                if let Some(error) = &snapshot_error {
+                    response = response.with_warning(format!(
+                        "Automatic pre-overwrite snapshot failed: {}",
+                        error
+                    ));
+                }
+                wrap_response(
+                    response.with_next_steps(vec!["read_file".to_string(), "rollback".to_string()]),
+                )
             }
             Err(e) => Err(protocol_err(e)),
         }
@@ -183,6 +440,41 @@ impl McpTools {
                 }
                 wrap_response(response.with_next_steps(vec!["read_file".to_string()]))
             }
+            Err(e) => Err(protocol_err(e)),
+        }
+    }
+
+    /// Insert text before a 1-indexed line.
+    pub async fn insert_lines(
+        &self,
+        path: String,
+        line: usize,
+        content: String,
+        expected_hash: Option<String>,
+        dry_run: bool,
+    ) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        match self
+            .tools
+            .insert_lines(&path, line, &content, expected_hash.as_deref(), dry_run)
+            .await
+        {
+            Ok(result) => wrap_response(
+                StandardResponse::success(
+                    "insert_lines",
+                    serde_json::json!({
+                        "path": path,
+                        "line": line,
+                        "success": result.success,
+                        "old_hash": result.old_hash,
+                        "new_hash": result.new_hash,
+                        "diff_preview": result.diff_preview,
+                        "dry_run": dry_run
+                    }),
+                    start,
+                )
+                .with_next_steps(vec!["read_file".to_string()]),
+            ),
             Err(e) => Err(protocol_err(e)),
         }
     }
@@ -340,7 +632,7 @@ impl McpTools {
         match self.tools.list_snapshots(&path).await {
             Ok(snapshots) => wrap_response(StandardResponse::success(
                 "list_snapshots",
-                serde_json::json!({"path": path, "snapshots": serde_json::to_value(&snapshots).unwrap(), "count": snapshots.len()}),
+                serde_json::json!({"path": path, "snapshots": serde_json::to_value(&snapshots)?, "count": snapshots.len()}),
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -372,7 +664,7 @@ impl McpTools {
         match self.tools.find_in_file(&path, &pattern).await {
             Ok(results) => wrap_response(StandardResponse::success(
                 "find_in_file",
-                serde_json::json!({"path": path, "pattern": pattern, "matches": serde_json::to_value(&results).unwrap(), "count": results.len()}),
+                serde_json::json!({"path": path, "pattern": pattern, "matches": serde_json::to_value(&results)?, "count": results.len()}),
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -396,7 +688,7 @@ impl McpTools {
         {
             Ok(results) => wrap_response(StandardResponse::success(
                 "find_in_files",
-                serde_json::json!({"pattern": pattern, "matches": serde_json::to_value(&results).unwrap(), "count": results.len()}),
+                serde_json::json!({"pattern": pattern, "matches": serde_json::to_value(&results)?, "count": results.len()}),
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -467,7 +759,7 @@ impl McpTools {
         match self.tools.apply_patch(&path, &patch).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "apply_patch",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -489,7 +781,7 @@ impl McpTools {
         {
             Ok(result) => wrap_response(StandardResponse::success(
                 "merge_file",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -502,10 +794,20 @@ impl McpTools {
         pattern: Option<String>,
         options: Option<ListFilesOptions>,
     ) -> ProtocolResult<serde_json::Value> {
+        self.list_files_for_root(None, pattern, options).await
+    }
+
+    /// List files under a selected root.
+    pub async fn list_files_for_root(
+        &self,
+        root: Option<&str>,
+        pattern: Option<String>,
+        options: Option<ListFilesOptions>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self
             .tools
-            .list_files_recursive(pattern.clone(), options)
+            .list_files_recursive_for_root(root, pattern.clone(), options)
             .await
         {
             Ok(files) => wrap_response(StandardResponse::success(
@@ -524,15 +826,27 @@ impl McpTools {
         replacement: String,
         options: Option<FindAndReplaceOptions>,
     ) -> ProtocolResult<serde_json::Value> {
+        self.find_and_replace_for_root(None, pattern, replacement, options)
+            .await
+    }
+
+    /// Find and replace in files under a selected root.
+    pub async fn find_and_replace_for_root(
+        &self,
+        root: Option<&str>,
+        pattern: String,
+        replacement: String,
+        options: Option<FindAndReplaceOptions>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
         match self
             .tools
-            .find_and_replace(pattern, replacement, options)
+            .find_and_replace_for_root(root, pattern, replacement, options)
             .await
         {
             Ok(result) => wrap_response(StandardResponse::success(
                 "find_and_replace",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -547,7 +861,7 @@ impl McpTools {
         match self.tools.batch_read(paths).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "batch_read",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -563,7 +877,7 @@ impl McpTools {
         match self.tools.batch_edit(operations).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "batch_edit",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -578,7 +892,7 @@ impl McpTools {
         match self.tools.file_stats(&path).await {
             Ok(stats) => wrap_response(StandardResponse::success(
                 "file_stats",
-                serde_json::to_value(&stats).unwrap(),
+                serde_json::to_value(&stats)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -595,7 +909,7 @@ impl McpTools {
         match self.tools.tree(&path, depth).await {
             Ok(tree) => wrap_response(StandardResponse::success(
                 "tree",
-                serde_json::to_value(&tree).unwrap(),
+                serde_json::to_value(&tree)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -606,11 +920,19 @@ impl McpTools {
 
     /// Get git status
     pub async fn git_status(&self) -> ProtocolResult<serde_json::Value> {
+        self.git_status_for_root(None).await
+    }
+
+    /// Get git status for a selected root.
+    pub async fn git_status_for_root(
+        &self,
+        root: Option<&str>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
-        match self.tools.git_status().await {
+        match self.tools.git_status_for_root(root).await {
             Ok(status) => wrap_response(StandardResponse::success(
                 "git_status",
-                serde_json::to_value(&status).unwrap(),
+                serde_json::to_value(&status)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -630,7 +952,7 @@ impl McpTools {
             Ok(snapshot) => wrap_response(
                 StandardResponse::success(
                     "create_workspace_snapshot",
-                    serde_json::to_value(&snapshot).unwrap(),
+                    serde_json::to_value(&snapshot)?,
                     start,
                 )
                 .with_next_steps(vec![
@@ -679,7 +1001,7 @@ impl McpTools {
         match self.tools.get_working_directory().await {
             Ok(info) => wrap_response(StandardResponse::success(
                 "get_working_dir",
-                serde_json::to_value(&info).unwrap(),
+                serde_json::to_value(&info)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -698,7 +1020,7 @@ impl McpTools {
         match self.tools.json_get(path, json_path).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "json_get",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -716,7 +1038,7 @@ impl McpTools {
         match self.tools.json_set(path, json_path, value).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "json_set",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -733,7 +1055,7 @@ impl McpTools {
         match self.tools.json_merge(path, updates).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "json_merge",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -750,15 +1072,29 @@ impl McpTools {
         destination: String,
         options: Option<BulkOperationOptions>,
     ) -> ProtocolResult<serde_json::Value> {
+        self.bulk_move_for_root(ctx, None, pattern, destination, options)
+            .await
+    }
+
+    /// Bulk move files under a selected root.
+    pub async fn bulk_move_for_root(
+        &self,
+        ctx: Option<&CallToolContext>,
+        root: Option<&str>,
+        pattern: String,
+        destination: String,
+        options: Option<BulkOperationOptions>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
-        let opts = options.clone().unwrap_or_default();
+        let opts = options.unwrap_or_default();
+        let plan = self
+            .tools
+            .plan_bulk(root, pattern.clone(), Some(destination.clone()), &opts)
+            .await
+            .map_err(protocol_err)?;
         if !opts.dry_run {
-            let count = self
-                .tools
-                .list_files_recursive(Some(pattern.clone()), None)
-                .await
-                .map_err(protocol_err)?
-                .len();
+            let count = plan.len();
+            let pattern = format!("{} (root {})", pattern, root.unwrap_or("."));
             let action = Action::BulkMove {
                 pattern: pattern.clone(),
                 destination: destination.clone(),
@@ -775,10 +1111,10 @@ impl McpTools {
                 Err(e) => return Err(Box::new(McpProtocolError(e))),
             }
         }
-        match self.tools.bulk_move(pattern, destination, options).await {
+        match self.tools.apply_bulk(plan, &opts).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "bulk_move",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -792,15 +1128,27 @@ impl McpTools {
         pattern: String,
         options: Option<BulkOperationOptions>,
     ) -> ProtocolResult<serde_json::Value> {
+        self.bulk_delete_for_root(ctx, None, pattern, options).await
+    }
+
+    /// Bulk delete files under a selected root.
+    pub async fn bulk_delete_for_root(
+        &self,
+        ctx: Option<&CallToolContext>,
+        root: Option<&str>,
+        pattern: String,
+        options: Option<BulkOperationOptions>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
-        let opts = options.clone().unwrap_or_default();
+        let opts = options.unwrap_or_default();
+        let plan = self
+            .tools
+            .plan_bulk(root, pattern.clone(), None, &opts)
+            .await
+            .map_err(protocol_err)?;
         if !opts.dry_run {
-            let count = self
-                .tools
-                .list_files_recursive(Some(pattern.clone()), None)
-                .await
-                .map_err(protocol_err)?
-                .len();
+            let count = plan.len();
+            let pattern = format!("{} (root {})", pattern, root.unwrap_or("."));
             let action = Action::BulkDelete {
                 pattern: pattern.clone(),
                 count,
@@ -816,10 +1164,10 @@ impl McpTools {
                 Err(e) => return Err(Box::new(McpProtocolError(e))),
             }
         }
-        match self.tools.bulk_delete(pattern, options).await {
+        match self.tools.apply_bulk(plan, &opts).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "bulk_delete",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -833,8 +1181,22 @@ impl McpTools {
         &self,
         size_threshold_bytes: u64,
     ) -> ProtocolResult<serde_json::Value> {
+        self.find_large_files_for_root(None, size_threshold_bytes)
+            .await
+    }
+
+    /// Find large files under a selected root.
+    pub async fn find_large_files_for_root(
+        &self,
+        root: Option<&str>,
+        size_threshold_bytes: u64,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
-        match self.tools.find_large_files(size_threshold_bytes).await {
+        match self
+            .tools
+            .find_large_files_for_root(root, size_threshold_bytes)
+            .await
+        {
             Ok(files) => wrap_response(StandardResponse::success(
                 "find_large_files",
                 serde_json::json!({"files": files, "count": files.len(), "threshold_bytes": size_threshold_bytes}),
@@ -846,11 +1208,19 @@ impl McpTools {
 
     /// Find duplicate files
     pub async fn find_duplicates(&self) -> ProtocolResult<serde_json::Value> {
+        self.find_duplicates_for_root(None).await
+    }
+
+    /// Find duplicate files under a selected root.
+    pub async fn find_duplicates_for_root(
+        &self,
+        root: Option<&str>,
+    ) -> ProtocolResult<serde_json::Value> {
         let start = Instant::now();
-        match self.tools.find_duplicates().await {
+        match self.tools.find_duplicates_for_root(root).await {
             Ok(result) => wrap_response(StandardResponse::success(
                 "find_duplicates",
-                serde_json::to_value(&result).unwrap(),
+                serde_json::to_value(&result)?,
                 start,
             )),
             Err(e) => Err(protocol_err(e)),
@@ -887,6 +1257,18 @@ impl McpTools {
     }
 
     // ==================== Health Check ====================
+
+    /// Effective permission policy, including allow/deny rules and defaults.
+    pub async fn get_policy(&self) -> ProtocolResult<serde_json::Value> {
+        let start = Instant::now();
+        wrap_response(StandardResponse::success(
+            "get_policy",
+            serde_json::json!({
+                "policy": serde_json::to_value(self.policy.snapshot()).unwrap_or_default()
+            }),
+            start,
+        ))
+    }
 
     /// Health check endpoint - returns server status and configuration
     pub async fn health_check(&self) -> ProtocolResult<serde_json::Value> {
@@ -940,6 +1322,9 @@ impl McpTools {
         if metrics_enabled {
             capabilities.push("opentelemetry_metrics");
         }
+        if config.allow_runtime_roots {
+            capabilities.push("runtime_roots");
+        }
 
         wrap_response(StandardResponse::success(
             "health_check",
@@ -947,6 +1332,7 @@ impl McpTools {
                 "status": if persistent_snapshots { "healthy" } else { "degraded" },
                 "version": env!("CARGO_PKG_VERSION"),
                 "working_directory": self.tools.working_dir_string(),
+                "roots": self.tools.roots(),
                 "snapshot_store": snapshot_status,
                 "metrics": metrics_status,
                 "config": {
@@ -1377,6 +1763,93 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|capability| capability == "persistent_snapshots")
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_dry_run_previews_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = McpTools::new(FileTools::new(dir.path()));
+        tools
+            .write_file("a.txt".into(), "old\n".into(), false)
+            .await
+            .unwrap();
+
+        let response = tools
+            .write_file("a.txt".into(), "new\n".into(), true)
+            .await
+            .unwrap();
+
+        assert_eq!(response["data"]["dry_run"], true);
+        let diff = response["data"]["diff_preview"].as_str().unwrap();
+        assert!(diff.contains("-old"));
+        assert!(diff.contains("+new"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "old\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_overwrite_snapshots_previous_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = McpTools::new(FileTools::new(dir.path()));
+        tools
+            .write_file("a.txt".into(), "old\n".into(), false)
+            .await
+            .unwrap();
+
+        let response = tools
+            .write_file("a.txt".into(), "new\n".into(), false)
+            .await
+            .unwrap();
+
+        assert_eq!(response["data"]["overwritten_existing"], true);
+        let snapshot_hash = response["data"]["snapshot_hash"].as_str().unwrap();
+        assert!(
+            response["data"]["rollback_hint"]
+                .as_str()
+                .unwrap()
+                .contains(snapshot_hash)
+        );
+
+        tools
+            .file_tools()
+            .rollback("a.txt", snapshot_hash)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "old\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn insert_lines_previews_and_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = McpTools::new(FileTools::new(dir.path()));
+        tools
+            .write_file("a.txt".into(), "one\nthree\n".into(), false)
+            .await
+            .unwrap();
+
+        let preview = tools
+            .insert_lines("a.txt".into(), 2, "two".into(), None, true)
+            .await
+            .unwrap();
+        assert_eq!(preview["data"]["dry_run"], true);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "one\nthree\n"
+        );
+
+        tools
+            .insert_lines("a.txt".into(), 2, "two".into(), None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "one\ntwo\nthree\n"
         );
     }
 }

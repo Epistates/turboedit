@@ -1,7 +1,5 @@
 //! Boot the MCP server with the selected TurboMCP 4 transport.
 
-use std::path::PathBuf;
-
 use opentelemetry::global;
 #[cfg(not(feature = "otlp"))]
 use opentelemetry_sdk::metrics::SdkMeterProvider;
@@ -9,15 +7,18 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 use crate::TurboEditServer;
 use crate::cli::ServeArgs;
-use turboedit_tools::PolicyConfig;
+use turboedit_tools::{PolicyConfig, RootResolver};
+use turbomcp::prelude::{IntoServerBuilder, stdio};
 
 /// Run the MCP server with the chosen transport.
 ///
 /// Returns once the transport shuts down cleanly.
 pub async fn run(
-    working_dir: PathBuf,
+    roots: RootResolver,
+    allow_runtime_roots: bool,
     policy: PolicyConfig,
     args: ServeArgs,
+    legacy_tools: bool,
     log_level: &str,
 ) -> anyhow::Result<()> {
     #[cfg(feature = "otlp")]
@@ -40,7 +41,8 @@ pub async fn run(
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         transport = %args.transport,
-        working_dir = %working_dir.display(),
+        working_dir = %roots.default_path().display(),
+        roots = ?roots.list(),
         "starting TurboEdit MCP server"
     );
 
@@ -65,11 +67,15 @@ pub async fn run(
         turboedit_tools::init_metrics(&meter);
     }
 
-    let server = TurboEditServer::with_policy(&working_dir, policy);
+    let server = TurboEditServer::with_root_resolver(roots, allow_runtime_roots, policy)
+        .catalog(legacy_tools)
+        .await
+        .map_err(|e| anyhow::anyhow!("catalog: {e}"))?;
 
     match args.transport.as_str() {
         "stdio" => server
-            .run_stdio()
+            .into_server()
+            .serve(stdio())
             .await
             .map_err(|e| anyhow::anyhow!("stdio: {e}"))?,
         #[cfg(feature = "http")]
@@ -115,6 +121,7 @@ pub async fn run(
     Ok(())
 }
 
+#[cfg(any(test, feature = "http", feature = "websocket"))]
 fn parse_addr(bind: &str, port: u16) -> anyhow::Result<std::net::SocketAddr> {
     use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 

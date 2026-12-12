@@ -18,6 +18,7 @@ use tokio::time::timeout;
 use turbomcp::prelude::CallToolContext;
 
 use crate::policy::{Action, McpProtocolError, PermissionDecision, PolicyEngine};
+use crate::roots::RootResolver;
 use turboedit_core::{Error, Result};
 
 /// Maximum bytes captured from stdout/stderr per stream.
@@ -34,7 +35,8 @@ pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 300;
 pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
 
 /// Options accepted by [`CommandTools::exec`].
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, turbomcp::schemars::JsonSchema)]
+#[schemars(crate = "turbomcp::schemars")]
 pub struct ExecOptions {
     /// Working directory for the child process. Resolved relative to the
     /// server's working_dir; absolute paths must already lie inside it.
@@ -47,12 +49,96 @@ pub struct ExecOptions {
     /// Optional stdin payload. When `None`, stdin is closed.
     #[serde(default)]
     pub stdin: Option<String>,
-    /// Wall-clock timeout in seconds. Caps at [`MAX_EXEC_TIMEOUT_SECS`].
+    /// Wall-clock timeout in seconds (default 300, capped at 600).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
-    /// Maximum bytes to capture from each of stdout/stderr.
+    /// Maximum bytes to capture from each of stdout/stderr (default 1 MiB,
+    /// capped at 10 MiB). Output beyond the cap is truncated and flagged.
     #[serde(default)]
     pub output_cap_bytes: Option<usize>,
+}
+
+impl<'de> Deserialize<'de> for ExecOptions {
+    /// Accept both a regular JSON object and a JSON-encoded string. Some MCP
+    /// clients stringify object-valued arguments in transit; supporting both
+    /// shapes keeps the tool usable without weakening the advertised schema.
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let value = match value {
+            serde_json::Value::String(json) => {
+                serde_json::from_str(&json).map_err(D::Error::custom)?
+            }
+            other => other,
+        };
+        let fields: ExecOptionsFields = serde_json::from_value(value).map_err(D::Error::custom)?;
+        Ok(fields.into())
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ExecOptionsFields {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    #[serde(default)]
+    stdin: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    output_cap_bytes: Option<usize>,
+}
+
+impl From<ExecOptionsFields> for ExecOptions {
+    fn from(fields: ExecOptionsFields) -> Self {
+        Self {
+            cwd: fields.cwd,
+            env: fields.env,
+            stdin: fields.stdin,
+            timeout_secs: fields.timeout_secs,
+            output_cap_bytes: fields.output_cap_bytes,
+        }
+    }
+}
+
+/// MCP-facing wrapper for [`ExecOptions`]. The advertised schema accepts a
+/// normal options object or a JSON-encoded string, because some clients
+/// stringify object-valued tool arguments in transit.
+#[derive(Debug, Clone, Serialize, turbomcp::schemars::JsonSchema)]
+#[schemars(crate = "turbomcp::schemars")]
+#[serde(untagged)]
+pub enum ExecOptionsArg {
+    Object(ExecOptions),
+    Json(String),
+}
+
+impl ExecOptionsArg {
+    pub fn into_options(self) -> std::result::Result<ExecOptions, serde_json::Error> {
+        match self {
+            Self::Object(options) => Ok(options),
+            Self::Json(json) => serde_json::from_str(&json),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExecOptionsArg {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let value = serde_json::Value::deserialize(deserializer)?;
+        serde_json::from_value::<ExecOptions>(value)
+            .map(Self::Object)
+            .map_err(D::Error::custom)
+    }
 }
 
 /// Result of a single command execution.
@@ -100,6 +186,7 @@ pub struct EnvInfo {
 #[derive(Clone)]
 pub struct CommandTools {
     working_dir: PathBuf,
+    roots: RootResolver,
     policy: Arc<PolicyEngine>,
 }
 
@@ -107,6 +194,16 @@ impl CommandTools {
     pub fn new(working_dir: impl AsRef<Path>, policy: Arc<PolicyEngine>) -> Self {
         Self {
             working_dir: working_dir.as_ref().to_path_buf(),
+            roots: RootResolver::single(working_dir),
+            policy,
+        }
+    }
+
+    /// Create command tools sharing a multi-root resolver.
+    pub fn with_roots(roots: RootResolver, policy: Arc<PolicyEngine>) -> Self {
+        Self {
+            working_dir: roots.default_path().to_path_buf(),
+            roots,
             policy,
         }
     }
@@ -115,31 +212,20 @@ impl CommandTools {
         &self.policy
     }
 
-    /// Resolve `cwd` against the server's working_dir. Refuses paths that
-    /// escape the working_dir to keep the policy/sandbox honest.
+    /// Resolve `cwd` against the selected root. Refuses paths that escape the
+    /// configured roots to keep the policy/sandbox honest.
     fn resolve_cwd(&self, cwd: Option<&str>) -> Result<PathBuf> {
         let candidate = match cwd {
-            None | Some("") | Some(".") => self.working_dir.clone(),
-            Some(p) => {
-                let raw = PathBuf::from(p);
-                if raw.is_absolute() {
-                    raw
-                } else {
-                    self.working_dir.join(raw)
-                }
-            }
+            None | Some("") => self.working_dir.clone(),
+            Some(path) => self.roots.resolve(path)?.path,
         };
-        let canonical = candidate.canonicalize().map_err(|e| {
-            Error::Other(format!("Cannot use cwd `{}`: {}", candidate.display(), e))
-        })?;
-        let root = self
-            .working_dir
-            .canonicalize()
-            .unwrap_or_else(|_| self.working_dir.clone());
-        if !canonical.starts_with(&root) {
-            return Err(Error::path_traversal(canonical));
+        if !candidate.is_dir() {
+            return Err(Error::Other(format!(
+                "Cannot use cwd `{}`: not an accessible directory",
+                candidate.display()
+            )));
         }
-        Ok(canonical)
+        Ok(candidate)
     }
 
     /// Spawn a process under the policy. `ctx` is the optional MCP request
@@ -195,45 +281,12 @@ impl CommandTools {
         }
 
         let started = Instant::now();
-        let mut child = cmd
+        let child = cmd
             .spawn()
-            .map_err(|e| Error::Other(format!("Failed to spawn `{}`: {}", command, e)))?;
-
-        if let Some(stdin_data) = opts.stdin
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(stdin_data.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-
-        let stdout_handle = child.stdout.take();
-        let stderr_handle = child.stderr.take();
-        let stdout_task = tokio::spawn(async move { read_capped(stdout_handle, cap).await });
-        let stderr_task = tokio::spawn(async move { read_capped(stderr_handle, cap).await });
-
-        let wait_fut = child.wait();
-        let (status_res, timed_out) =
-            match timeout(Duration::from_secs(timeout_secs), wait_fut).await {
-                Ok(Ok(status)) => (Some(status), false),
-                Ok(Err(e)) => {
-                    return Err(Error::Other(format!(
-                        "Failed to wait on `{}`: {}",
-                        command, e
-                    )));
-                }
-                Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    (None, true)
-                }
-            };
-
-        let (stdout, stdout_truncated) =
-            stdout_task.await.unwrap_or_else(|_| (String::new(), false));
-        let (stderr, stderr_truncated) =
-            stderr_task.await.unwrap_or_else(|_| (String::new(), false));
-
+            .map_err(|e| Error::Other(format!("Failed to spawn `{command}`: {e}")))?;
+        let (status_res, stdout, stderr, stdout_truncated, stderr_truncated) =
+            capture_child(child, opts.stdin, cap, Duration::from_secs(timeout_secs)).await?;
+        let timed_out = status_res.is_none();
         let (exit_code, signal) = match status_res {
             Some(s) => {
                 let code = s.code();
@@ -303,38 +356,73 @@ impl CommandTools {
     }
 }
 
-async fn read_capped(
-    stream: Option<impl AsyncReadExt + Unpin + Send + 'static>,
+/// Include all pipe I/O in the deadline, even when a descendant inherits
+/// a pipe and the immediate child exits. Dropping the futures closes the pipes.
+pub(crate) async fn capture_child(
+    mut child: tokio::process::Child,
+    input: Option<String>,
     cap: usize,
-) -> (String, bool) {
-    let Some(mut s) = stream else {
-        return (String::new(), false);
-    };
-    let mut buf = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        match s.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() + n > cap {
-                    let take = cap.saturating_sub(buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    truncated = true;
-                    // Drain the rest so the child doesn't block on a full pipe.
-                    while let Ok(n) = s.read(&mut chunk).await {
-                        if n == 0 {
-                            break;
-                        }
-                    }
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
+    deadline: Duration,
+) -> Result<(Option<std::process::ExitStatus>, String, String, bool, bool)> {
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let io = async {
+        let write = async move {
+            use tokio::io::AsyncWriteExt;
+            if let (Some(mut pipe), Some(data)) = (stdin, input) {
+                let _ = pipe.write_all(data.as_bytes()).await;
             }
-            Err(_) => break,
+        };
+        let (status, _, out_result, err_result) = tokio::join!(
+            child.wait(),
+            write,
+            read_capped(stdout, cap, &mut out),
+            read_capped(stderr, cap, &mut err)
+        );
+        out_result?;
+        err_result?;
+        status.map_err(Error::io)
+    };
+    let status = match timeout(deadline, io).await {
+        Ok(status) => Some(status?),
+        Err(_) => {
+            let _ = child.kill().await;
+            None
         }
+    };
+    let truncated_out = out.len() > cap;
+    let truncated_err = err.len() > cap;
+    out.truncate(cap);
+    err.truncate(cap);
+    Ok((
+        status,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+        truncated_out,
+        truncated_err,
+    ))
+}
+
+async fn read_capped(
+    stream: Option<impl AsyncReadExt + Unpin>,
+    cap: usize,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    if let Some(mut stream) = stream {
+        // Keep one extra byte to distinguish exact fits from truncation.
+        (&mut stream)
+            .take(cap as u64 + 1)
+            .read_to_end(buf)
+            .await
+            .map_err(Error::io)?;
+        tokio::io::copy(&mut stream, &mut tokio::io::sink())
+            .await
+            .map_err(Error::io)?;
     }
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+    Ok(())
 }
 
 fn locate_in_path(command: &str) -> Option<PathBuf> {
@@ -525,6 +613,40 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_drains_stdout_while_writing_stdin() {
+        if locate_in_path("python3").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let t = tools(dir.path());
+        let script = concat!(
+            "import sys\n",
+            "sys.stdout.write('x' * (2 * 1024 * 1024))\n",
+            "sys.stdout.flush()\n",
+            "sys.stdin.read()\n",
+        );
+        let result = t
+            .exec(
+                None,
+                "python3".into(),
+                vec!["-c".into(), script.into()],
+                ExecOptions {
+                    stdin: Some("y".repeat(2 * 1024 * 1024)),
+                    timeout_secs: Some(15),
+                    output_cap_bytes: Some(1024),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.timed_out, "stdin/stdout pipes deadlocked");
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.stdout_truncated);
+    }
+
     #[tokio::test]
     async fn cwd_outside_working_dir_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -564,5 +686,46 @@ mod tests {
         assert!(!info.os.is_empty());
         assert!(!info.arch.is_empty());
         assert_eq!(info.working_dir, dir.path().display().to_string());
+    }
+
+    #[test]
+    fn exec_options_accept_stringified_json() {
+        let options: ExecOptions =
+            serde_json::from_value(serde_json::json!("{\"timeout_secs\": 1}")).unwrap();
+        assert_eq!(options.timeout_secs, Some(1));
+    }
+
+    #[test]
+    fn exec_options_arg_accepts_stringified_json() {
+        let arg: ExecOptionsArg =
+            serde_json::from_value(serde_json::json!("{\"timeout_secs\": 1}")).unwrap();
+        assert_eq!(arg.into_options().unwrap().timeout_secs, Some(1));
+    }
+
+    #[test]
+    fn exec_options_unknown_key_error_lists_valid_keys() {
+        let error = serde_json::from_value::<ExecOptions>(serde_json::json!({"timeotu_secs": 2}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("timeotu_secs"));
+        assert!(error.contains("timeout_secs"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deadline_includes_inherited_pipes() {
+        let child = Command::new("sh")
+            .args(["-c", "printf ready; sleep 3 &"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let (status, out, ..) = capture_child(child, None, 32, Duration::from_millis(500))
+            .await
+            .unwrap();
+        assert!(status.is_none());
+        assert_eq!(out, "ready");
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

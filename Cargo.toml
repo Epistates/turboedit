@@ -21,12 +21,12 @@ publish = true
 
 [workspace.dependencies]
 # Workspace crates
-turboedit-core = { path = "crates/turboedit-core" }
-turboedit-tools = { path = "crates/turboedit-tools" }
+turboedit-core = { version = "0.4.0", path = "crates/turboedit-core" }
+turboedit-tools = { version = "0.4.0", path = "crates/turboedit-tools" }
 
-# TurboMCP 4.x - server, transports, schema validation, SIMD codec, telemetry
-turbomcp = { path = "../turbomcp/crates/turbomcp", features = ["http", "websocket", "simd", "telemetry"] }
-turbomcp-telemetry = { path = "../turbomcp/crates/turbomcp-telemetry" }
+# TurboMCP 4.x - server, transports, SIMD codec, telemetry
+turbomcp = { version = "4.0.0-beta.4", features = ["http", "websocket", "simd", "telemetry"] }
+turbomcp-telemetry = { version = "4.0.0-beta.4" }
 
 # Async runtime
 tokio = { version = "1.54", features = ["full"] }
@@ -98,15 +98,12 @@ opentelemetry_sdk = "0.33"
 # Unique IDs
 ulid = "3"                # Sortable unique IDs for request tracking
 
-# Async utilities
 # Logging
-log = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
-simple_logger = "5"
 
 # Semantic search with tree-sitter
 tree-sitter = "0.27"

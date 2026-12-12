@@ -28,6 +28,22 @@ pub struct SnapshotStore {
 impl SnapshotStore {
     /// Create or open a snapshot database.
     pub fn new(db_path: &Path, wal_mode: bool) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            // Create with owner-only access before SQLite writes any snapshot
+            // content, then tighten pre-existing databases before opening them.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(db_path)
+                .map_err(Error::io)?;
+            std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(Error::io)?;
+        }
+
         let conn = Connection::open(db_path).map_err(|e| {
             Error::Other(format!(
                 "Failed to open snapshot database at {:?}: {}",
@@ -38,6 +54,13 @@ impl SnapshotStore {
         if wal_mode {
             conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
                 .map_err(|e| Error::Other(format!("Failed to enable WAL mode: {}", e)))?;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(Error::io)?;
         }
 
         Self::create_schema(&conn)?;
@@ -70,6 +93,22 @@ impl SnapshotStore {
             [],
         )
         .map_err(|e| Error::Other(format!("Failed to create snapshots table: {}", e)))?;
+
+        // Mutation responses expose content hashes. Keep an index of those
+        // versions separate from explicit snapshots so list_snapshots keeps
+        // its user-facing "named save point" semantics.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS content_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_path TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                content TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                UNIQUE(file_path, hash)
+            )",
+            [],
+        )
+        .map_err(|e| Error::Other(format!("Failed to create content_versions table: {}", e)))?;
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS workspace_snapshots (
@@ -106,6 +145,10 @@ impl SnapshotStore {
         );
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_snapshots_hash ON snapshots(hash)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_content_versions_file_path ON content_versions(file_path)",
             [],
         );
         let _ = conn.execute(
@@ -166,13 +209,55 @@ impl SnapshotStore {
         Ok(content)
     }
 
+    pub fn save_content_version(&self, file_path: &str, hash: &str, content: &str) -> Result<()> {
+        let timestamp = Self::now_secs();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO content_versions (file_path, hash, content, timestamp) VALUES (?1, ?2, ?3, ?4)",
+            params![file_path, hash, content, timestamp],
+        )
+        .map_err(|e| Error::Other(format!("Failed to save content version: {}", e)))?;
+        Ok(())
+    }
+
+    pub fn get_content_version(&self, file_path: &str, hash: &str) -> Result<String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        conn.query_row(
+            "SELECT content FROM content_versions WHERE file_path = ?1 AND hash = ?2",
+            params![file_path, hash],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| Error::Other(format!("Failed to read content version: {}", e)))?
+        .ok_or_else(|| Error::SnapshotNotFound(hash.to_string()))
+    }
+
+    pub fn clear_content_versions(&self, file_path: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        conn.execute(
+            "DELETE FROM content_versions WHERE file_path = ?1",
+            params![file_path],
+        )
+        .map_err(|e| Error::Other(format!("Failed to clear content versions: {}", e)))?;
+        Ok(())
+    }
+
     pub fn list_snapshots(&self, file_path: &str) -> Result<Vec<SnapshotInfo>> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         let mut stmt = conn
-            .prepare("SELECT hash, message, timestamp FROM snapshots WHERE file_path = ?1 ORDER BY timestamp DESC")
+            .prepare("SELECT hash, message, timestamp FROM snapshots WHERE file_path = ?1 ORDER BY timestamp DESC, id DESC")
             .map_err(|e| Error::Other(format!("Failed to prepare statement: {}", e)))?;
 
         let snapshots = stmt
@@ -201,7 +286,9 @@ impl SnapshotStore {
             .lock()
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         conn.execute(
-            "DELETE FROM snapshots WHERE file_path = ?1",
+            "DELETE FROM snapshots WHERE file_path = ?1
+             AND NOT EXISTS (SELECT 1 FROM workspace_snapshot_files w
+                WHERE w.file_path = snapshots.file_path AND w.file_hash = snapshots.hash)",
             params![file_path],
         )
         .map_err(|e| Error::Other(format!("Failed to clear snapshots: {}", e)))?;
@@ -268,6 +355,18 @@ impl SnapshotStore {
             .conn
             .lock()
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
+        let exists = conn
+            .query_row(
+                "SELECT 1 FROM workspace_snapshots WHERE workspace_hash = ?1",
+                params![workspace_hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| Error::Other(format!("Failed to read workspace snapshot: {}", e)))?;
+        if exists.is_none() {
+            return Err(Error::SnapshotNotFound(workspace_hash.to_string()));
+        }
+
         let mut stmt = conn
             .prepare(
                 "SELECT file_path, file_hash FROM workspace_snapshot_files WHERE workspace_hash = ?1",
@@ -291,7 +390,7 @@ impl SnapshotStore {
             .lock()
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         let mut stmt = conn
-            .prepare("SELECT workspace_hash, message, timestamp, file_count FROM workspace_snapshots ORDER BY timestamp DESC")
+            .prepare("SELECT workspace_hash, message, timestamp, file_count FROM workspace_snapshots ORDER BY timestamp DESC, id DESC")
             .map_err(|e| Error::Other(format!("Failed to prepare statement: {}", e)))?;
 
         let snapshots = stmt
@@ -331,6 +430,36 @@ impl SnapshotStore {
     pub async fn get_snapshot_async(&self, file_path: String, hash: String) -> Result<String> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || this.get_snapshot(&file_path, &hash))
+            .await
+            .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    pub async fn save_content_version_async(
+        &self,
+        file_path: String,
+        hash: String,
+        content: String,
+    ) -> Result<()> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.save_content_version(&file_path, &hash, &content))
+            .await
+            .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    pub async fn get_content_version_async(
+        &self,
+        file_path: String,
+        hash: String,
+    ) -> Result<String> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.get_content_version(&file_path, &hash))
+            .await
+            .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
+    }
+
+    pub async fn clear_content_versions_async(&self, file_path: String) -> Result<()> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.clear_content_versions(&file_path))
             .await
             .map_err(|e| Error::Other(format!("spawn_blocking failed: {}", e)))?
     }
@@ -386,7 +515,8 @@ impl SnapshotStore {
         if max_age_secs == 0 {
             return Ok(0);
         }
-        let cutoff = Self::now_secs() - max_age_secs as i64;
+        let cutoff =
+            Self::now_secs().saturating_sub(i64::try_from(max_age_secs).unwrap_or(i64::MAX));
 
         let conn = self
             .conn
@@ -441,7 +571,7 @@ impl SnapshotStore {
                      WHERE file_path = ?1
                        AND id NOT IN (
                            SELECT id FROM snapshots WHERE file_path = ?1
-                           ORDER BY timestamp DESC LIMIT ?2
+                           ORDER BY timestamp DESC, id DESC LIMIT ?2
                        )
                        AND NOT EXISTS (
                            SELECT 1 FROM workspace_snapshot_files AS workspace
@@ -475,7 +605,7 @@ impl SnapshotStore {
             .execute(
                 "DELETE FROM snapshots
                  WHERE id NOT IN (
-                     SELECT id FROM snapshots ORDER BY timestamp DESC LIMIT ?1
+                     SELECT id FROM snapshots ORDER BY timestamp DESC, id DESC LIMIT ?1
                  )
                  AND NOT EXISTS (
                      SELECT 1 FROM workspace_snapshot_files AS workspace
@@ -503,6 +633,40 @@ impl SnapshotStore {
         total += self.purge_by_age(max_age_secs)?;
         total += self.purge_per_file_limit(max_per_file)?;
         total += self.purge_total_limit(max_total)?;
+
+        // Mutation versions are independent of named save points. Apply the
+        // same retention limits without evicting explicit snapshots.
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| Error::Other(format!("Lock error: {e}")))?;
+        let purge = |sql: &str, param: i64| {
+            conn.execute(sql, [param])
+                .map_err(|e| Error::Other(format!("Failed to expire mutation versions: {e}")))
+        };
+        if max_age_secs > 0 {
+            let cutoff =
+                Self::now_secs().saturating_sub(i64::try_from(max_age_secs).unwrap_or(i64::MAX));
+            total += purge("DELETE FROM content_versions WHERE timestamp < ?1", cutoff)?;
+        }
+        if max_per_file > 0 {
+            total += purge(
+                "DELETE FROM content_versions WHERE id IN (
+                SELECT id FROM (SELECT id, ROW_NUMBER() OVER (
+                    PARTITION BY file_path ORDER BY timestamp DESC, id DESC
+                ) AS rank FROM content_versions) WHERE rank > ?1
+            )",
+                i64::try_from(max_per_file).unwrap_or(i64::MAX),
+            )?;
+        }
+        if max_total > 0 {
+            total += purge(
+                "DELETE FROM content_versions WHERE id IN (
+                SELECT id FROM content_versions ORDER BY timestamp DESC, id DESC LIMIT -1 OFFSET ?1
+            )",
+                i64::try_from(max_total).unwrap_or(i64::MAX),
+            )?;
+        }
         Ok(total)
     }
 
@@ -538,7 +702,8 @@ impl SnapshotStore {
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         let size: i64 = conn
             .query_row(
-                "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM snapshots",
+                "SELECT (SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) FROM snapshots)
+                    + (SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) FROM content_versions)",
                 [],
                 |row| row.get(0),
             )
@@ -604,12 +769,10 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(store.list_workspace_snapshots().unwrap().is_empty());
-        assert!(
-            store
-                .get_workspace_snapshot_files("workspace-hash")
-                .unwrap()
-                .is_empty()
-        );
+        assert!(matches!(
+            store.get_workspace_snapshot_files("workspace-hash"),
+            Err(Error::SnapshotNotFound(_))
+        ));
     }
 
     #[test]
@@ -624,5 +787,40 @@ mod tests {
             Err(Error::Other(message)) => assert!(message.contains("Failed to read snapshot")),
             other => panic!("expected database error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn missing_workspace_snapshot_is_an_error() {
+        let store = SnapshotStore::in_memory().unwrap();
+        match store.get_workspace_snapshot_files("missing") {
+            Err(Error::SnapshotNotFound(hash)) => assert_eq!(hash, "missing"),
+            other => panic!("expected missing workspace snapshot error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn versions_expire_independently_and_workspace_references_survive_clear() {
+        let store = SnapshotStore::in_memory().unwrap();
+        let hash = store.save_snapshot("a", "pinned", None).unwrap();
+        store
+            .save_workspace_snapshot("w", "save", &[("a".into(), hash.clone())])
+            .unwrap();
+        store.clear_snapshots("a").unwrap();
+        for (path, version) in [("a", "1"), ("a", "2"), ("b", "3")] {
+            store.save_content_version(path, version, version).unwrap();
+        }
+        assert_eq!(store.run_expiration_policy(0, 1, 0).unwrap(), 1);
+        assert!(store.get_content_version("a", "1").is_err());
+        assert_eq!(store.run_expiration_policy(0, 0, 1).unwrap(), 1);
+        assert_eq!(store.get_content_version("b", "3").unwrap(), "3");
+        assert_eq!(store.storage_size().unwrap(), 7);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE content_versions SET timestamp = 0", [])
+            .unwrap();
+        assert_eq!(store.run_expiration_policy(1, 0, 0).unwrap(), 1);
+        assert_eq!(store.get_snapshot("a", &hash).unwrap(), "pinned");
     }
 }

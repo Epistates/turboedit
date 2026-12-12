@@ -1,0 +1,207 @@
+//! Reproduce local-model calls through the real MCP transport and generated schemas.
+use serde_json::{Value, json};
+use std::{process::Stdio, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+
+struct Client {
+    stdin: ChildStdin,
+    replies: Lines<BufReader<ChildStdout>>,
+    id: usize,
+}
+
+impl Client {
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        let mut request = json!({"jsonrpc":"2.0", "method":method, "params":params});
+        let notify = method.starts_with("notifications/");
+        if !notify {
+            request["id"] = self.id.into();
+        }
+        self.stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        if notify {
+            return Value::Null;
+        }
+        loop {
+            let line = self
+                .replies
+                .next_line()
+                .await
+                .unwrap()
+                .expect("server exited");
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply.get("id").is_none() {
+                continue;
+            }
+            assert_eq!(reply["id"], self.id, "{reply}");
+            assert!(reply.get("result").is_some(), "{reply}");
+            return reply["result"].clone();
+        }
+    }
+
+    async fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        let result = self
+            .request(
+                "tools/call",
+                json!({
+                    "name":format!("turboedit__{tool}"), "arguments":arguments
+                }),
+            )
+            .await;
+        assert_eq!(
+            result["structuredContent"]["success"], true,
+            "{tool}: {result}"
+        );
+        result["structuredContent"]["data"].clone()
+    }
+}
+
+#[tokio::test]
+async fn legacy_workflow_over_stdio() {
+    workflow(true).await;
+}
+
+#[tokio::test]
+async fn grouped_workflow_over_stdio() {
+    workflow(false).await;
+}
+
+async fn workflow(legacy: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turboedit"))
+        .arg("--working-dir")
+        .arg(dir.path())
+        .arg("serve")
+        .args(legacy.then_some("--legacy-tools"))
+        .env_remove("TURBOEDIT_DEFAULT_ROOT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut client = Client {
+        stdin: child.stdin.take().unwrap(),
+        replies: BufReader::new(child.stdout.take().unwrap()).lines(),
+        id: 0,
+    };
+    tokio::time::timeout(Duration::from_secs(30), async move {
+        client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion":"2025-11-25", "capabilities":{},
+                    "clientInfo":{"name":"regression","version":"1"}
+                }),
+            )
+            .await;
+        client.request("notifications/initialized", json!({})).await;
+        let listed = client.request("tools/list",json!({})).await;
+        assert_eq!(listed["tools"].as_array().unwrap().len(), if legacy {65} else {19});
+        if !legacy {
+            let path = "test.json";
+            client.call("write",json!({"command":"file","path":path,"content":"{}"})).await;
+            let saved = client.call("snapshot",json!({"command":"create","path":path})).await;
+            let merged = client.call("json",json!({"command":"merge","path":path,"updates":{"more":2}})).await;
+            let diff = client.call("diff",json!({"command":"versions","path":path,"hash1":saved["hash"],"hash2":merged["new_hash"]})).await;
+            assert!(diff["diff"].as_str().unwrap().contains("more"));
+            client.call("batch",json!({"command":"read","paths":[path]})).await;
+            let found = client.call("find",json!({"command":"files","pattern":"*.json","options":{"min_size_bytes":2,"limit":1}})).await;
+            assert_eq!(found["files"],json!([path]));
+            client.call("bulk",json!({"command":"delete","pattern":"*.json","dry_run":true})).await;
+            for args in [
+                json!({"path":path}),
+                json!({"command":"unknown","path":path}),
+                json!({"command":"set","path":path,"json_path":"$.more"}),
+                json!({"command":"get","path":path,"json_path":"$.more","updates":{}}),
+            ] {
+                let reply = client.request("tools/call", json!({"name":"turboedit__json","arguments":args})).await;
+                assert_eq!(reply["isError"],true,"{reply}");
+            }
+            assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(dir.path().join(path)).unwrap()).unwrap(), json!({"more":2}));
+            drop(client);
+            assert!(child.wait().await.unwrap().success());
+            return;
+        }
+        let path = "test.json";
+        client
+            .call("write_file", json!({"path":path,"content":"{\"ok\":1}"}))
+            .await;
+        let saved = client.call("snapshot", json!({"path":path})).await;
+        let merged = client
+            .call("json_merge", json!({"path":path,"updates":"{\"more\":2}"}))
+            .await;
+        assert_eq!(saved["hash"], merged["old_hash"]);
+        let diff = client
+            .call(
+                "diff_versions",
+                json!({
+                    "path":path,"hash1":saved["hash"],"hash2":merged["new_hash"]
+                }),
+            )
+            .await;
+        assert!(diff["diff"].as_str().unwrap().contains("more"));
+        client
+            .call(
+                "bulk_delete",
+                json!({"root":".","pattern":"*.json","dry_run":true}),
+            )
+            .await;
+        let plan = client
+            .call(
+                "bulk_move",
+                json!({
+                    "root":dir.path(),"pattern":"*.json","destination":"out",
+                    "dry_run":false, "options":"{\"dry_run\":true}"
+                }),
+            )
+            .await;
+        assert_eq!(plan["files_processed"], 1);
+        client.call("find_and_replace", json!({
+            "root":"workspace","pattern":"ok","replacement":"changed","options":{"dry_run":true}
+        })).await;
+        let file = dir.path().join(path);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap(),
+            json!({"ok":1,"more":2})
+        );
+        client
+            .call("rollback", json!({"path":path, "hash":saved["hash"]}))
+            .await;
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "{\"ok\":1}");
+        drop(client);
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .expect("stdio workflow timed out");
+}
+
+#[test]
+fn strict_policy_denies_exec_and_conflicting_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let invoke = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_turboedit"))
+            .env_remove("TURBOEDIT_AUTO_APPROVE")
+            .env_remove("TURBOEDIT_DEFAULT_ROOT")
+            .arg("--working-dir")
+            .arg(dir.path())
+            .arg("--strict-policy")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = invoke(&["exec", "go", "version"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Permission denied"));
+    assert_eq!(
+        invoke(&["--auto-approve", "get-policy"]).status.code(),
+        Some(2)
+    );
+    let result = invoke(&["get-policy"]);
+    assert!(result.status.success());
+    let policy: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(policy["data"]["policy"]["default"], "deny");
+    assert_eq!(policy["data"]["policy"]["allowlist"], json!([]));
+}

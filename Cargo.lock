@@ -520,15 +520,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
-name = "colored"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
-dependencies = [
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "combine"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2350,6 +2341,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hyper-timeout"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
+dependencies = [
+ "hyper",
+ "hyper-util",
+ "pin-project-lite",
+ "tokio",
+ "tower-service",
+]
+
+[[package]]
 name = "hyper-util"
 version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3066,15 +3070,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "num_threads"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3134,6 +3129,9 @@ dependencies = [
  "prost",
  "reqwest",
  "thiserror",
+ "tokio",
+ "tonic",
+ "tonic-types",
 ]
 
 [[package]]
@@ -3145,6 +3143,8 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "prost",
+ "tonic",
+ "tonic-prost",
 ]
 
 [[package]]
@@ -3221,6 +3221,26 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "pin-project"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9"
+dependencies = [
+ "pin-project-internal",
+]
+
+[[package]]
+name = "pin-project-internal"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -3333,6 +3353,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "prost-types"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
+dependencies = [
+ "prost",
 ]
 
 [[package]]
@@ -3637,7 +3666,6 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -4189,18 +4217,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
-name = "simple_logger"
-version = "5.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7038d0e96661bf9ce647e1a6f6ef6d6f3663f66d9bf741abf14ba4876071c17"
-dependencies = [
- "colored",
- "log",
- "time",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4437,9 +4453,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
 dependencies = [
  "deranged",
- "libc",
  "num-conv",
- "num_threads",
  "powerfmt",
  "serde_core",
  "time-core",
@@ -4601,6 +4615,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic"
+version = "0.14.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4afa42e3e9b8699a6306ba7dc44fb6f276300b0e1ea1a53f6e7a1571575c7673"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "h2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-timeout",
+ "hyper-util",
+ "percent-encoding",
+ "pin-project",
+ "sync_wrapper",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "tracing",
+]
+
+[[package]]
+name = "tonic-prost"
+version = "0.14.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "661635665bad9a3fe07d971e82b445144a7821a2e30658a8ba42ac16a7018179"
+dependencies = [
+ "bytes",
+ "prost",
+ "tonic",
+]
+
+[[package]]
+name = "tonic-types"
+version = "0.14.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "895631736e8b44255b805ec4db0c7ce94847dff9edeb0bd52e3c6a3494f7123e"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4608,9 +4672,12 @@ checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
 dependencies = [
  "futures-core",
  "futures-util",
+ "indexmap",
  "pin-project-lite",
+ "slab",
  "sync_wrapper",
  "tokio",
+ "tokio-util",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -4920,11 +4987,10 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
- "log",
  "opentelemetry",
  "opentelemetry_sdk",
+ "serde",
  "serde_json",
- "simple_logger",
  "tempfile",
  "tokio",
  "tracing",
@@ -4976,15 +5042,15 @@ dependencies = [
 
 [[package]]
 name = "turbomcp"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "707545e3f2e2d6dcb2256d171d356dd3f2b358497850c1a5e782ee4c17582145"
 dependencies = [
- "async-trait",
  "schemars",
  "serde",
  "serde_json",
  "tokio",
  "tower",
- "turbomcp-client",
  "turbomcp-core",
  "turbomcp-macros",
  "turbomcp-protocol",
@@ -4997,22 +5063,29 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-auth"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4048d940e3f1c1edae54894b70819cb1614901dfe5b3548266434fdfd9aa15c1"
 dependencies = [
  "futures",
  "ipnet",
+ "parking_lot 0.13.0",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
  "turbomcp-core",
+ "turbomcp-service",
  "zeroize",
 ]
 
 [[package]]
 name = "turbomcp-client"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3b9df48c04de0be0d7abbb547a23cc2307d1c79ebd0f592dfd6c697f0fc3aee"
 dependencies = [
  "async-trait",
  "futures",
@@ -5035,9 +5108,12 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-core"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac94bd04b0ccbfc3dcc0221b5fae9d6556da7d4934a3e38dacdb369f49ff904e"
 dependencies = [
  "bytes",
+ "hashbrown 0.17.2",
  "serde",
  "serde_json",
  "sonic-rs",
@@ -5046,7 +5122,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-macros"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18f34ef4e2c5363c126a9978ad9ecb5f6232ba962a98a7e8dea63628ddfe7d8a"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5057,7 +5135,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-protocol"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5aee59eb718ce0779e1a6aaefe878409bf26d7cf35279dbf16488b2f90e9abc"
 dependencies = [
  "serde",
  "serde_json",
@@ -5066,11 +5146,12 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-proxy"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17462f7c8ce4d2c37765597b4b848be757911f59ebb991d90add7cb2730347e9"
 dependencies = [
  "async-trait",
  "futures",
- "getrandom 0.4.4",
  "http",
  "moka",
  "parking_lot 0.13.0",
@@ -5088,13 +5169,14 @@ dependencies = [
  "turbomcp-server",
  "turbomcp-service",
  "turbomcp-transport-http",
- "which",
  "zeroize",
 ]
 
 [[package]]
 name = "turbomcp-server"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8565cb257ace21e5cc63b8bf82eb6951851a33d0b225742078a42cc4f4e443e2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5102,7 +5184,6 @@ dependencies = [
  "fluent-uri",
  "futures",
  "getrandom 0.4.4",
- "hmac",
  "jsonschema",
  "moka",
  "parking_lot 0.13.0",
@@ -5128,7 +5209,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-service"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5adab2726774cfbc15382b4cddd47fc63c16affee062945f8cb9a00e762dec2e"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -5146,7 +5229,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-telemetry"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a8ac8f2935d7279345a028ef204b427b6ac03af3ec673af6e1a00ae6b19194e"
 dependencies = [
  "getrandom 0.4.4",
  "hmac",
@@ -5157,7 +5242,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
- "tokio",
  "tower",
  "tracing",
  "tracing-opentelemetry",
@@ -5170,7 +5254,9 @@ dependencies = [
 
 [[package]]
 name = "turbomcp-transport-http"
-version = "4.0.0-beta.3"
+version = "4.0.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce3a3af95058e841696de923bfc3d2ee3e7d2f5f9831e3256c5b4bdc8ace8087"
 dependencies = [
  "async-trait",
  "axum",
@@ -5195,6 +5281,7 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
+ "turbomcp-client",
  "turbomcp-core",
  "turbomcp-protocol",
  "turbomcp-service",
@@ -5490,15 +5577,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "which"
-version = "8.0.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
-dependencies = [
- "libc",
 ]
 
 [[package]]

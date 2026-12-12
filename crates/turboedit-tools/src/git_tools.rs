@@ -16,12 +16,13 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::command_tools::{MAX_OUTPUT_CAP_BYTES, capture_child};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
-use tokio::time::timeout;
 use turbomcp::prelude::CallToolContext;
 
 use crate::policy::{Action, McpProtocolError, PermissionDecision, PolicyEngine};
+use crate::roots::RootResolver;
 use turboedit_core::{Error, Result};
 
 const GIT_TIMEOUT_SECS: u64 = 60;
@@ -55,6 +56,7 @@ pub struct GitLogEntry {
 
 /// Options for `git_diff`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct GitDiffOptions {
     /// Limit the diff to specific paths.
     #[serde(default)]
@@ -72,6 +74,7 @@ pub struct GitDiffOptions {
 
 /// Options for `git_commit`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitCommitOptions {
     pub message: String,
     /// Stage all tracked changes first (`git commit -a`).
@@ -97,6 +100,7 @@ pub enum GitResetMode {
 
 /// Options for `git_reset`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitResetOptions {
     /// Target ref (default: HEAD).
     #[serde(default)]
@@ -121,6 +125,7 @@ pub enum GitStashAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitStashOptions {
     pub action: GitStashAction,
     #[serde(default)]
@@ -133,6 +138,8 @@ pub struct GitStashOptions {
 #[derive(Clone)]
 pub struct GitTools {
     working_dir: PathBuf,
+    roots: RootResolver,
+    selected_root: Option<String>,
     policy: Arc<PolicyEngine>,
 }
 
@@ -140,8 +147,31 @@ impl GitTools {
     pub fn new(working_dir: impl AsRef<Path>, policy: Arc<PolicyEngine>) -> Self {
         Self {
             working_dir: working_dir.as_ref().to_path_buf(),
+            roots: RootResolver::single(working_dir),
+            selected_root: None,
             policy,
         }
+    }
+
+    /// Create git tools sharing a multi-root resolver.
+    pub fn with_roots(roots: RootResolver, policy: Arc<PolicyEngine>) -> Self {
+        Self {
+            working_dir: roots.default_path().to_path_buf(),
+            roots,
+            selected_root: None,
+            policy,
+        }
+    }
+
+    /// Clone this toolkit with a different default root for subsequent calls.
+    pub fn for_root(&self, root: &str) -> Result<Self> {
+        let target = self.roots.resolve_root_selector(root)?;
+        Ok(Self {
+            working_dir: target.path,
+            roots: self.roots.clone(),
+            selected_root: Some(root.to_string()),
+            policy: self.policy.clone(),
+        })
     }
 
     pub fn policy(&self) -> &PolicyEngine {
@@ -151,33 +181,41 @@ impl GitTools {
     // -------------------- internal helpers --------------------
 
     async fn run_git(&self, args: &[&str]) -> Result<GitOutput> {
-        let output_fut = Command::new("git")
+        let working_dir = match &self.selected_root {
+            Some(root) => self.roots.resolve_root_selector(root)?.path,
+            None => self.working_dir.clone(),
+        };
+        let child = Command::new("git")
             .args(args)
-            .current_dir(&self.working_dir)
+            .current_dir(working_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output();
-
-        let output = timeout(Duration::from_secs(GIT_TIMEOUT_SECS), output_fut)
-            .await
-            .map_err(|_| {
-                Error::Other(format!(
-                    "git {} timed out after {}s",
-                    args.join(" "),
-                    GIT_TIMEOUT_SECS
-                ))
-            })?
-            .map_err(|e| Error::Other(format!("Failed to spawn git: {}", e)))?;
+            .spawn()
+            .map_err(|e| Error::Other(format!("Failed to spawn git: {e}")))?;
+        let (status, stdout, stderr, out_cut, err_cut) = capture_child(
+            child,
+            None,
+            MAX_OUTPUT_CAP_BYTES,
+            Duration::from_secs(GIT_TIMEOUT_SECS),
+        )
+        .await?;
+        let status = status
+            .ok_or_else(|| Error::Other(format!("Git timed out after {GIT_TIMEOUT_SECS}s")))?;
+        if out_cut || err_cut {
+            return Err(Error::Other(format!(
+                "Git output exceeded {MAX_OUTPUT_CAP_BYTES} bytes per stream. Narrow the requested paths or revision range."
+            )));
+        }
 
         Ok(GitOutput {
             command: "git".into(),
             args: args.iter().map(|s| s.to_string()).collect(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            exit_code: output.status.code(),
-            success: output.status.success(),
+            stdout,
+            stderr,
+            exit_code: status.code(),
+            success: status.success(),
         })
     }
 
@@ -612,5 +650,57 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not a git option"));
+    }
+
+    #[tokio::test]
+    async fn selected_git_directory_status_and_branch_ranges() {
+        if skip_if_no_git() {
+            return;
+        }
+        let (dir, tools) = init_repo().await;
+        assert!(
+            tools
+                .run_git(&["branch", "baseline"])
+                .await
+                .unwrap()
+                .success
+        );
+        std::fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+        assert!(tools.run_git(&["add", ".gitignore"]).await.unwrap().success);
+        std::fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+        std::fs::write(dir.path().join(".gitattributes"), "* text=auto\n").unwrap();
+        let files = crate::FileTools::ephemeral(dir.path());
+        let status = files.git_status_for_root(Some(".")).await.unwrap();
+        assert!(status.added.iter().any(|p| p == ".gitignore"), "{status:?}");
+        assert!(status.modified.iter().any(|p| p == "a.txt"));
+        assert!(status.untracked.iter().any(|p| p == ".gitattributes"));
+        assert!(
+            tools
+                .run_git(&["commit", "-qm", "ignore"])
+                .await
+                .unwrap()
+                .success
+        );
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for selector in [".", dir.path().to_str().unwrap(), nested.to_str().unwrap()] {
+            let selected = tools.for_root(selector).unwrap();
+            assert_eq!(
+                selected.working_dir,
+                if selector == "." {
+                    dir.path().canonicalize().unwrap()
+                } else {
+                    Path::new(selector).canonicalize().unwrap()
+                }
+            );
+            let out = selected
+                .diff(GitDiffOptions {
+                    base: Some("baseline..HEAD".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(out.success && out.stdout.contains(".gitignore"), "{out:?}");
+        }
     }
 }

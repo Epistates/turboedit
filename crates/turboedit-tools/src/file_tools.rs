@@ -9,6 +9,7 @@
 //! - Request ID tracking for idempotency
 
 use crate::metrics::get_metrics;
+use crate::roots::{NamedRoot, ResolvedRootPath, RootInfo, RootResolver};
 use dashmap::DashMap;
 use governor::{
     Quota, RateLimiter,
@@ -57,6 +58,9 @@ pub struct FileToolsConfig {
     /// Edit operation timeout in milliseconds (default: 30000). Bounds the
     /// caller's wait for CPU-intensive fuzzy matching.
     pub edit_timeout_ms: u64,
+    /// Permit runtime root additions through the MCP management tool. Each
+    /// addition still requires interactive user confirmation.
+    pub allow_runtime_roots: bool,
 }
 
 impl Default for FileToolsConfig {
@@ -73,6 +77,7 @@ impl Default for FileToolsConfig {
             snapshot_max_per_file: 100,
             snapshot_max_total: 10000,
             edit_timeout_ms: 30_000, // 30 seconds
+            allow_runtime_roots: false,
         }
     }
 }
@@ -86,12 +91,14 @@ pub use crate::snapshot_store::{
 /// File operations manager with persistent snapshot storage
 #[derive(Clone)]
 pub struct FileTools {
-    /// Working directory (base path for operations)
-    working_dir: PathBuf,
+    /// Named filesystem roots and their confinement rules
+    roots: RootResolver,
     /// Configuration
     config: FileToolsConfig,
     /// In-memory history managers per file (fallback)
     histories: Arc<RwLock<HashMap<String, HistoryManager>>>,
+    /// In-memory content-version index (fallback)
+    content_versions: Arc<RwLock<HashMap<String, HashMap<String, String>>>>,
     /// Persistent snapshot store
     snapshot_store: Arc<RwLock<Option<SnapshotStore>>>,
     /// Snapshot store status (for reporting)
@@ -117,6 +124,77 @@ struct CachedRequest {
 
 /// Default TTL for cached requests (15 minutes)
 const REQUEST_CACHE_TTL_SECS: u64 = 900;
+
+/// Write a file atomically by persisting a temporary sibling and renaming it
+/// over the destination. Readers see either the previous complete content or
+/// the new complete content, never a partially written file.
+async fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| Error::InvalidInput {
+        message: format!("Path has no parent directory: {}", path.display()),
+    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| Error::InvalidInput {
+            message: format!("Path does not name a file: {}", path.display()),
+        })?
+        .to_string_lossy()
+        .into_owned();
+    let permissions = tokio::fs::metadata(path)
+        .await
+        .ok()
+        .map(|metadata| metadata.permissions());
+
+    let mut temporary = None;
+    for _ in 0..16 {
+        let candidate = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            file_name,
+            std::process::id(),
+            Ulid::generate()
+        ));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if permissions.is_some() {
+            options.mode(0o600);
+        }
+        match options.open(&candidate).await {
+            Ok(file) => {
+                temporary = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(Error::io(error)),
+        }
+    }
+
+    let (temporary_path, mut file) = temporary.ok_or_else(|| {
+        Error::Other(format!(
+            "Failed to allocate a temporary file for {}",
+            path.display()
+        ))
+    })?;
+
+    let write_result = async {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions).await.map_err(Error::io)?;
+        }
+        file.write_all(content).await.map_err(Error::io)?;
+        file.flush().await.map_err(Error::io)?;
+        file.sync_all().await.map_err(Error::io)?;
+        drop(file);
+        tokio::fs::rename(&temporary_path, path)
+            .await
+            .map_err(Error::io)?;
+        Ok::<(), Error>(())
+    }
+    .await;
+
+    if write_result.is_err() {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+    }
+    write_result
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JsonPathSegment {
@@ -288,13 +366,9 @@ impl FileTools {
 
     /// Create new file tools with custom configuration
     pub fn with_config(working_dir: impl AsRef<Path>, config: FileToolsConfig) -> Self {
-        let canonical_working_dir = working_dir
-            .as_ref()
-            .canonicalize()
-            .unwrap_or_else(|_| working_dir.as_ref().to_path_buf());
-
+        let roots = RootResolver::single(working_dir);
         let (snapshot_store, status) = match Self::init_snapshot_store(
-            &canonical_working_dir,
+            roots.default_path(),
             config.sqlite_wal_mode,
         ) {
             Ok((store, path)) => {
@@ -310,19 +384,72 @@ impl FileTools {
             }
         };
 
-        Self::from_parts(canonical_working_dir, config, snapshot_store, status)
+        Self::from_parts(roots, config, snapshot_store, status)
+    }
+
+    /// Create file tools with multiple named roots.
+    pub fn with_roots(
+        roots: Vec<NamedRoot>,
+        default_root: Option<String>,
+        config: FileToolsConfig,
+    ) -> Result<Self> {
+        Ok(Self::with_resolver(
+            RootResolver::new(roots, default_root)?,
+            config,
+        ))
+    }
+
+    /// Create file tools around an existing root resolver.
+    pub fn with_resolver(roots: RootResolver, config: FileToolsConfig) -> Self {
+        let (snapshot_store, status) = match Self::init_snapshot_store(
+            roots.default_path(),
+            config.sqlite_wal_mode,
+        ) {
+            Ok((store, path)) => {
+                info!(path = %path.display(), "Initialized persistent snapshot store");
+                (Some(store), SnapshotStoreStatus::Persistent(path))
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to initialize persistent snapshot store: {}. Using in-memory fallback.",
+                    e
+                );
+                (None, SnapshotStoreStatus::InMemory(e.to_string()))
+            }
+        };
+
+        Self::from_parts(roots, config, snapshot_store, status)
     }
 
     /// Create an in-memory tool set that never creates `.turboedit` or opens a
     /// database. Useful for schema introspection and embedders that only need
     /// the registered tool catalog.
     pub fn ephemeral(working_dir: impl AsRef<Path>) -> Self {
-        let canonical_working_dir = working_dir
-            .as_ref()
-            .canonicalize()
-            .unwrap_or_else(|_| working_dir.as_ref().to_path_buf());
         Self::from_parts(
-            canonical_working_dir,
+            RootResolver::single(working_dir),
+            FileToolsConfig::default(),
+            None,
+            SnapshotStoreStatus::InMemory("ephemeral tool instance".into()),
+        )
+    }
+
+    /// Create a schema-only tool set with multiple named roots.
+    pub fn ephemeral_with_roots(
+        roots: Vec<NamedRoot>,
+        default_root: Option<String>,
+    ) -> Result<Self> {
+        Ok(Self::from_parts(
+            RootResolver::new(roots, default_root)?,
+            FileToolsConfig::default(),
+            None,
+            SnapshotStoreStatus::InMemory("ephemeral tool instance".into()),
+        ))
+    }
+
+    /// Create a schema-only tool set from an existing root resolver.
+    pub fn ephemeral_with_resolver(roots: RootResolver) -> Self {
+        Self::from_parts(
+            roots,
             FileToolsConfig::default(),
             None,
             SnapshotStoreStatus::InMemory("ephemeral tool instance".into()),
@@ -330,7 +457,7 @@ impl FileTools {
     }
 
     fn from_parts(
-        working_dir: PathBuf,
+        roots: RootResolver,
         config: FileToolsConfig,
         snapshot_store: Option<SnapshotStore>,
         status: SnapshotStoreStatus,
@@ -342,9 +469,10 @@ impl FileTools {
         let rate_limiter = Arc::new(RateLimiter::direct(quota));
 
         Self {
-            working_dir,
+            roots,
             config,
             histories: Arc::new(RwLock::new(HashMap::new())),
+            content_versions: Arc::new(RwLock::new(HashMap::new())),
             snapshot_store: Arc::new(RwLock::new(snapshot_store)),
             snapshot_store_status: Arc::new(RwLock::new(status)),
             edit_engine: EditEngine::new(),
@@ -359,6 +487,12 @@ impl FileTools {
     /// outside the workspace.
     fn init_snapshot_store(working_dir: &Path, wal_mode: bool) -> Result<(SnapshotStore, PathBuf)> {
         let snapshot_dir = working_dir.join(".turboedit");
+
+        // A storage alias could change permissions on an unrelated directory.
+        if snapshot_dir.is_symlink() {
+            return Err(Error::path_traversal(snapshot_dir));
+        }
+
         std::fs::create_dir_all(&snapshot_dir).map_err(|e| {
             Error::Other(format!(
                 "Failed to create snapshot directory {:?}: {}",
@@ -370,20 +504,41 @@ impl FileTools {
             return Err(Error::path_traversal(snapshot_dir));
         }
 
-        let db_path = snapshot_dir.join("snapshots.db");
-        if db_path.exists() {
-            let canonical_db = db_path.canonicalize().map_err(Error::io)?;
-            if !canonical_db.starts_with(working_dir) {
-                return Err(Error::path_traversal(canonical_db));
-            }
-        } else if db_path
-            .symlink_metadata()
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false)
+        #[cfg(unix)]
         {
-            return Err(Error::path_traversal(db_path));
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&snapshot_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(Error::io)?;
         }
 
+        // Ignore SQLite journals too. A repository-level *.db pattern misses
+        // the WAL, which may contain entire previous versions of edited files.
+        let ignore = snapshot_dir.join(".gitignore");
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(ignore)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(b"/snapshots.db*\n/.gitignore\n")
+                    .map_err(Error::io)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(Error::io(error)),
+        }
+        for name in [
+            "snapshots.db",
+            "snapshots.db-wal",
+            "snapshots.db-shm",
+            "snapshots.db-journal",
+        ] {
+            let entry = snapshot_dir.join(name);
+            if entry.is_symlink() {
+                return Err(Error::path_traversal(entry));
+            }
+        }
+        let db_path = snapshot_dir.join("snapshots.db");
         let store = SnapshotStore::new(&db_path, wal_mode)?;
         Ok((store, db_path))
     }
@@ -394,14 +549,35 @@ impl FileTools {
         Ok(Self::new(cwd))
     }
 
-    /// Get the working directory
+    /// Get the default working directory.
     pub fn working_dir(&self) -> &Path {
-        &self.working_dir
+        self.roots.default_path()
     }
 
     /// Get working directory as a string for display/serialization
     pub fn working_dir_string(&self) -> String {
-        self.working_dir.display().to_string()
+        self.roots.default_path().display().to_string()
+    }
+
+    /// Get the shared root resolver for command/git integrations.
+    pub fn root_resolver(&self) -> &RootResolver {
+        &self.roots
+    }
+
+    /// List configured roots, default first.
+    pub fn roots(&self) -> Vec<RootInfo> {
+        self.roots.list()
+    }
+
+    /// Add a named root. The caller is responsible for enforcing runtime
+    /// authorization policy.
+    pub fn add_root(&self, name: String, path: impl AsRef<Path>) -> Result<RootInfo> {
+        self.roots.add(name, path)
+    }
+
+    /// Add a root whose canonical path was explicitly approved.
+    pub(crate) fn add_approved_root(&self, name: String, path: &Path) -> Result<RootInfo> {
+        self.roots.add_approved(name, path)
     }
 
     /// Get snapshot store status
@@ -497,7 +673,7 @@ impl FileTools {
 
     /// Validate that the working directory exists and is accessible
     pub fn validate_working_dir(&self) -> Result<WorkingDirInfo> {
-        let resolved = &self.working_dir;
+        let resolved = self.roots.default_path();
 
         if !resolved.exists() {
             return Err(Error::Other(format!(
@@ -552,8 +728,11 @@ impl FileTools {
             Err(_) => None,
         };
 
+        let roots = self.roots.list();
         Ok(WorkingDirInfo {
             path: resolved.display().to_string(),
+            root: self.roots.default_root_name().to_string(),
+            roots,
             exists: true,
             is_directory: true,
             can_read,
@@ -566,7 +745,7 @@ impl FileTools {
         })
     }
 
-    /// Resolve a path inside the working directory.
+    /// Resolve a path inside its selected root.
     ///
     /// Security considerations:
     /// - Lexically normalizes `..` before checking containment.
@@ -575,21 +754,18 @@ impl FileTools {
     /// - Rejects broken symlinks instead of letting a later write follow them.
     /// - Returns the canonical target for existing paths; for new paths, it
     ///   appends the missing suffix to the canonical parent.
+    fn resolve_target(&self, path: &str) -> Result<ResolvedRootPath> {
+        self.roots.resolve(path)
+    }
+
     fn resolve_path(&self, path: &str) -> Result<PathBuf> {
-        let working_dir = &self.working_dir;
-        let path_buf = PathBuf::from(path);
-        let base_path = if path_buf.is_absolute() {
-            path_buf
-        } else {
-            working_dir.join(path_buf)
-        };
-        let normalized = normalize_path(&base_path);
+        Ok(self.resolve_target(path)?.path)
+    }
 
-        if !normalized.starts_with(working_dir) {
-            return Err(Error::path_traversal(normalized));
-        }
-
-        canonicalize_with_missing(&normalized, working_dir)
+    /// Stable key for snapshots/history. Default-root files retain the
+    /// historical relative key; other roots are root-qualified.
+    fn storage_key(&self, path: &str) -> Result<String> {
+        Ok(self.resolve_target(path)?.qualified_path())
     }
 
     /// Resolve a directory entry without following the final component.
@@ -598,37 +774,33 @@ impl FileTools {
     /// renaming a symlink must affect the link itself, not its target. Parent
     /// directories are still canonicalized and confined to the workspace.
     fn resolve_entry_path(&self, path: &str) -> Result<PathBuf> {
-        let path_buf = PathBuf::from(path);
-        let base_path = if path_buf.is_absolute() {
-            path_buf
-        } else {
-            self.working_dir.join(path_buf)
-        };
-        let normalized = normalize_path(&base_path);
-        if !normalized.starts_with(&self.working_dir) {
-            return Err(Error::path_traversal(normalized));
-        }
+        Ok(self.roots.resolve_entry(path)?.path)
+    }
 
-        let file_name = normalized
-            .file_name()
-            .ok_or_else(|| Error::InvalidInput {
-                message: format!("Path does not name a directory entry: {path}"),
-            })?
-            .to_os_string();
-        let parent = normalized.parent().ok_or_else(|| Error::InvalidInput {
-            message: format!("Path has no parent directory: {path}"),
-        })?;
-        let resolved_parent = canonicalize_with_missing(parent, &self.working_dir)?;
-        Ok(resolved_parent.join(file_name))
+    pub(crate) fn check_write_size(&self, size: usize) -> Result<()> {
+        if size as u64 > self.config.max_file_size {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "Output size {size} bytes exceeds maximum allowed {} bytes",
+                    self.config.max_file_size
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Check file size against limit
     async fn check_file_size(&self, path: &Path) -> Result<u64> {
         let metadata = tokio::fs::metadata(path).await.map_err(Error::io)?;
+        if !metadata.is_file() {
+            return Err(Error::InvalidInput {
+                message: format!("Expected a regular file: {}", path.display()),
+            });
+        }
         let size = metadata.len();
         if size > self.config.max_file_size {
             return Err(Error::Other(format!(
-                "File size {} bytes exceeds maximum allowed {} bytes. Use streaming API for large files.",
+                "File size {} bytes exceeds maximum allowed {} bytes. Use read_lines, head, or tail for partial reads instead of reading the whole file.",
                 size, self.config.max_file_size
             )));
         }
@@ -675,6 +847,7 @@ impl FileTools {
     #[instrument(skip(self, content), fields(path = %path, content_len = content.len()))]
     pub async fn write_file(&self, path: &str, content: &str) -> Result<()> {
         let guard = get_metrics().map(|m| m.operation_start("write_file"));
+        self.check_write_size(content.len())?;
         let content_len = content.len() as u64;
 
         self.check_rate_limit().await?;
@@ -689,22 +862,22 @@ impl FileTools {
             return Err(Error::io(e));
         }
 
-        // Use proper async file writing with explicit flush
-        let write_result = async {
-            let mut file = tokio::fs::File::create(&resolved)
-                .await
-                .map_err(Error::io)?;
-            file.write_all(content.as_bytes())
-                .await
-                .map_err(Error::io)?;
-            file.flush().await.map_err(Error::io)?;
-            file.sync_all().await.map_err(Error::io)?;
-            Ok::<(), Error>(())
-        }
-        .await;
+        let previous = if tokio::fs::try_exists(&resolved).await.map_err(Error::io)? {
+            self.check_file_size(&resolved).await?;
+            Some(
+                tokio::fs::read_to_string(&resolved)
+                    .await
+                    .map_err(Error::io)?,
+            )
+        } else {
+            None
+        };
+        let write_result = atomic_write(&resolved, content.as_bytes()).await;
 
         match write_result {
             Ok(()) => {
+                self.index_mutation_versions(path, previous.as_deref(), content, "write_file")
+                    .await;
                 if let Some(metrics) = get_metrics() {
                     metrics.record_file_io("write_file", content_len, true);
                 }
@@ -814,20 +987,9 @@ impl FileTools {
             metrics.record_edit(blocks.len() as u64, 0, applied);
         }
 
+        self.check_write_size(new_content.len())?;
         if !dry_run && result.success {
-            // Use proper async file writing with explicit flush
-            let write_result = async {
-                let mut file = tokio::fs::File::create(&resolved)
-                    .await
-                    .map_err(Error::io)?;
-                file.write_all(new_content.as_bytes())
-                    .await
-                    .map_err(Error::io)?;
-                file.flush().await.map_err(Error::io)?;
-                file.sync_all().await.map_err(Error::io)?;
-                Ok::<(), Error>(())
-            }
-            .await;
+            let write_result = atomic_write(&resolved, new_content.as_bytes()).await;
 
             if let Err(e) = write_result {
                 if let Some(g) = guard {
@@ -835,6 +997,8 @@ impl FileTools {
                 }
                 return Err(e);
             }
+            self.index_mutation_versions(path, Some(&current_content), &new_content, "edit_file")
+                .await;
 
             if let Some(metrics) = get_metrics() {
                 metrics.record_file_io("edit_file", new_content.len() as u64, true);
@@ -845,6 +1009,96 @@ impl FileTools {
             g.success();
         }
         Ok(result)
+    }
+
+    /// Insert text before a 1-indexed line, preserving the file's line endings.
+    #[instrument(skip(self, content), fields(path = %path, line = line))]
+    pub async fn insert_lines(
+        &self,
+        path: &str,
+        line: usize,
+        content: &str,
+        expected_hash: Option<&str>,
+        dry_run: bool,
+    ) -> Result<EditResult> {
+        let guard = get_metrics().map(|m| m.operation_start("insert_lines"));
+
+        self.check_rate_limit().await?;
+        let resolved = self.resolve_path(path)?;
+        self.check_file_size(&resolved).await?;
+        let current_content = match tokio::fs::read_to_string(&resolved).await {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(g) = guard {
+                    g.failure("io_error");
+                }
+                return Err(Error::io(e));
+            }
+        };
+
+        if let Some(expected) = expected_hash {
+            let actual = compute_hash(&current_content);
+            if expected != actual {
+                if let Some(g) = guard {
+                    g.failure("hash_mismatch");
+                }
+                return Err(Error::hash_mismatch(expected.to_string(), actual));
+            }
+        }
+
+        let new_content = match self
+            .edit_engine
+            .insert_at_line(&current_content, line, content)
+        {
+            Ok(content) => content,
+            Err(e) => {
+                if let Some(g) = guard {
+                    g.failure("invalid_line");
+                }
+                return Err(e);
+            }
+        };
+
+        self.check_write_size(new_content.len())?;
+        let diff_preview = if dry_run {
+            Some(diffy::create_patch(&current_content, &new_content).to_string())
+        } else {
+            None
+        };
+
+        if !dry_run {
+            if let Err(e) = atomic_write(&resolved, new_content.as_bytes()).await {
+                if let Some(g) = guard {
+                    g.failure("write_error");
+                }
+                return Err(e);
+            }
+            self.index_mutation_versions(
+                path,
+                Some(&current_content),
+                &new_content,
+                "insert_lines",
+            )
+            .await;
+            if let Some(metrics) = get_metrics() {
+                metrics.record_file_io("insert_lines", new_content.len() as u64, true);
+            }
+        }
+
+        if let Some(g) = guard {
+            g.success();
+        }
+
+        Ok(EditResult {
+            success: true,
+            old_hash: compute_hash(&current_content),
+            new_hash: compute_hash(&new_content),
+            blocks_applied: 1,
+            total_blocks: 1,
+            diff_preview,
+            warnings: Vec::new(),
+            match_strategies: Vec::new(),
+        })
     }
 
     /// Delete file (idempotent - succeeds if file doesn't exist)
@@ -1050,6 +1304,7 @@ impl FileTools {
         self.check_rate_limit().await?;
         let content = self.read_file(path).await?;
         let content_size = content.len() as u64;
+        let storage_key = self.storage_key(path)?;
 
         // Try persistent storage first (async to avoid blocking)
         let store_opt = self
@@ -1060,7 +1315,7 @@ impl FileTools {
 
         if let Some(store) = store_opt {
             let result = store
-                .save_snapshot_async(path.to_string(), content.clone(), message.clone())
+                .save_snapshot_async(storage_key.clone(), content.clone(), message.clone())
                 .await;
             if result.is_ok() {
                 if let Some(metrics) = get_metrics() {
@@ -1070,39 +1325,7 @@ impl FileTools {
                     g.success();
                 }
 
-                // Periodic expiration: run every 100 snapshots
-                // Use Acquire/Release ordering for proper synchronization
-                let count = self
-                    .snapshot_counter
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                if count > 0 && count.is_multiple_of(100) {
-                    // Use compare_exchange to ensure only one expiration task runs at a time
-                    // This prevents multiple concurrent snapshots from spawning duplicate tasks
-                    if self
-                        .expiration_running
-                        .compare_exchange(
-                            false,
-                            true,
-                            std::sync::atomic::Ordering::AcqRel,
-                            std::sync::atomic::Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        // We won the race - spawn expiration task
-                        let self_clone = self.clone();
-                        tokio::spawn(async move {
-                            let result = self_clone.run_snapshot_expiration().await;
-                            // Clear the flag when done, regardless of result
-                            self_clone
-                                .expiration_running
-                                .store(false, std::sync::atomic::Ordering::Release);
-                            if let Err(e) = result {
-                                warn!("Snapshot expiration failed: {}", e);
-                            }
-                        });
-                    }
-                    // Else: another task is already running, skip this one
-                }
+                self.schedule_expiration();
             } else if let Some(g) = guard {
                 g.failure("storage_error");
             }
@@ -1114,7 +1337,7 @@ impl FileTools {
             .histories
             .write()
             .map_err(|e| Error::Other(format!("Lock poisoned: {}", e)))?;
-        let history = histories.entry(path.to_string()).or_default();
+        let history = histories.entry(storage_key).or_default();
         let hash = history.snapshot(&content, message);
 
         if let Some(metrics) = get_metrics() {
@@ -1126,6 +1349,80 @@ impl FileTools {
         Ok(hash)
     }
 
+    fn schedule_expiration(&self) {
+        use std::sync::atomic::Ordering;
+        if self.snapshot_counter.fetch_add(1, Ordering::Relaxed) % 100 != 99
+            || self.expiration_running.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let tools = self.clone();
+        tokio::spawn(async move {
+            let result = tools.run_snapshot_expiration().await;
+            tools.expiration_running.store(false, Ordering::Release);
+            if let Err(error) = result {
+                warn!("Snapshot expiration failed: {error}");
+            }
+        });
+    }
+
+    /// Best-effort persistence for content hashes returned by mutating
+    /// tools. Keeping both sides of a mutation makes old_hash and new_hash
+    /// resolvable by diff_versions/merge_file/rollback.
+    async fn index_mutation_versions(
+        &self,
+        path: &str,
+        previous: Option<&str>,
+        new_content: &str,
+        operation: &str,
+    ) {
+        if let Some(previous) = previous {
+            self.save_content_version(path, previous, operation).await;
+        }
+        self.save_content_version(path, new_content, operation)
+            .await;
+    }
+
+    async fn save_content_version(&self, path: &str, content: &str, operation: &str) {
+        let storage_key = match self.storage_key(path) {
+            Ok(key) => key,
+            Err(error) => {
+                warn!(
+                    "Could not resolve content-version key for {}: {}",
+                    path, error
+                );
+                return;
+            }
+        };
+        let hash = compute_hash(content);
+        let store_opt = self
+            .snapshot_store
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+
+        if let Some(store) = store_opt {
+            if let Err(error) = store
+                .save_content_version_async(storage_key, hash.clone(), content.to_string())
+                .await
+            {
+                warn!("Could not save content version for {}: {}", path, error);
+            } else {
+                self.schedule_expiration();
+            }
+        } else if let Ok(mut versions) = self.content_versions.write() {
+            versions
+                .entry(storage_key)
+                .or_default()
+                .insert(hash.clone(), content.to_string());
+        }
+
+        debug!(
+            "Indexed {} content version {} for {}",
+            operation, hash, path
+        );
+    }
+
     /// Rollback file to a previous snapshot
     #[instrument(skip(self), fields(path = %path, hash = %hash))]
     pub async fn rollback(&self, path: &str, hash: &str) -> Result<()> {
@@ -1133,52 +1430,13 @@ impl FileTools {
 
         self.check_rate_limit().await?;
 
-        // Try persistent storage first (async to avoid blocking)
-        let store_opt = self
-            .snapshot_store
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone());
-
-        let content = if let Some(store) = store_opt {
-            store
-                .get_snapshot_async(path.to_string(), hash.to_string())
-                .await
-                .ok()
-        } else {
-            None
-        };
-
-        let content = if let Some(c) = content {
-            c
-        } else {
-            // Fall back to in-memory storage
-            let histories = match self.histories.read() {
-                Ok(h) => h,
-                Err(e) => {
-                    if let Some(g) = guard {
-                        g.failure("lock_poisoned");
-                    }
-                    return Err(Error::Other(format!("Lock poisoned: {}", e)));
+        let content = match self.load_snapshot_content(path, hash).await {
+            Ok(content) => content,
+            Err(e) => {
+                if let Some(g) = guard {
+                    g.failure("snapshot_not_found");
                 }
-            };
-            let history = match histories.get(path) {
-                Some(h) => h,
-                None => {
-                    if let Some(g) = guard {
-                        g.failure("no_history");
-                    }
-                    return Err(Error::Other(format!("No history found for file: {}", path)));
-                }
-            };
-            match history.rollback_to(hash) {
-                Ok(c) => c,
-                Err(e) => {
-                    if let Some(g) = guard {
-                        g.failure("rollback_error");
-                    }
-                    return Err(e);
-                }
+                return Err(e);
             }
         };
 
@@ -1194,8 +1452,71 @@ impl FileTools {
         result
     }
 
+    /// Load snapshot content from the active store without hiding database
+    /// failures behind the in-memory fallback.
+    async fn load_snapshot_content(&self, path: &str, hash: &str) -> Result<String> {
+        let storage_key = self.storage_key(path)?;
+        let store_opt = self
+            .snapshot_store
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+
+        if let Some(store) = store_opt {
+            match store
+                .get_snapshot_async(storage_key.clone(), hash.to_string())
+                .await
+            {
+                Ok(content) => return Ok(content),
+                Err(Error::SnapshotNotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+            match store
+                .get_content_version_async(storage_key.clone(), hash.to_string())
+                .await
+            {
+                Ok(content) => return Ok(content),
+                Err(Error::SnapshotNotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        } else {
+            let histories = self
+                .histories
+                .read()
+                .map_err(|e| Error::Other(format!("Lock poisoned: {}", e)))?;
+            if let Some(content) = histories
+                .get(&storage_key)
+                .and_then(|history| history.rollback_to(hash).ok())
+            {
+                return Ok(content);
+            }
+            let versions = self
+                .content_versions
+                .read()
+                .map_err(|e| Error::Other(format!("Lock poisoned: {}", e)))?;
+            if let Some(content) = versions
+                .get(&storage_key)
+                .and_then(|versions| versions.get(hash))
+            {
+                return Ok(content.clone());
+            }
+        }
+
+        // Mutation responses expose content hashes. Accept the current
+        // file's hash even when snapshot persistence was best-effort or the
+        // file was changed outside TurboEdit.
+        if let Ok(current) = self.read_file(path).await
+            && compute_hash(&current) == hash
+        {
+            return Ok(current);
+        }
+
+        Err(Error::SnapshotNotFound(hash.to_string()))
+    }
+
     /// List all snapshots for a file
     pub async fn list_snapshots(&self, path: &str) -> Result<Vec<SnapshotInfo>> {
+        let storage_key = self.storage_key(path)?;
         // Try persistent storage first (async to avoid blocking)
         let store_opt = self
             .snapshot_store
@@ -1204,7 +1525,7 @@ impl FileTools {
             .and_then(|guard| guard.clone());
 
         if let Some(store) = store_opt {
-            return store.list_snapshots_async(path.to_string()).await;
+            return store.list_snapshots_async(storage_key.clone()).await;
         }
 
         // Fall back to in-memory storage
@@ -1213,13 +1534,14 @@ impl FileTools {
             .read()
             .map_err(|e| Error::Other(format!("Lock poisoned: {}", e)))?;
         let history = histories
-            .get(path)
+            .get(&storage_key)
             .ok_or_else(|| Error::Other(format!("No history found for file: {}", path)))?;
         Ok(history.list_snapshots())
     }
 
     /// Clear history for a specific file
     pub async fn clear_history(&self, path: &str) -> Result<()> {
+        let storage_key = self.storage_key(path)?;
         // Clear from persistent storage (async to avoid blocking)
         let store_opt = self
             .snapshot_store
@@ -1228,12 +1550,18 @@ impl FileTools {
             .and_then(|guard| guard.clone());
 
         if let Some(store) = store_opt {
-            store.clear_snapshots_async(path.to_string()).await?;
+            store.clear_snapshots_async(storage_key.clone()).await?;
+            store
+                .clear_content_versions_async(storage_key.clone())
+                .await?;
         }
 
         // Clear from in-memory storage
         if let Ok(mut histories) = self.histories.write() {
-            histories.remove(path);
+            histories.remove(&storage_key);
+        }
+        if let Ok(mut versions) = self.content_versions.write() {
+            versions.remove(&storage_key);
         }
         Ok(())
     }
@@ -1378,52 +1706,13 @@ impl FileTools {
     ) -> Result<MergeResult> {
         let guard = get_metrics().map(|m| m.operation_start("merge_file"));
 
-        // Get the base version from history (async to avoid blocking)
-        let store_opt = self
-            .snapshot_store
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone());
-
-        let persistent_content = if let Some(store) = store_opt {
-            store
-                .get_snapshot_async(path.to_string(), base_hash.to_string())
-                .await
-                .ok()
-        } else {
-            None
-        };
-
-        let base_content = if let Some(c) = persistent_content {
-            c
-        } else {
-            // Fall back to in-memory
-            let histories = match self.histories.read() {
-                Ok(h) => h,
-                Err(e) => {
-                    if let Some(g) = guard {
-                        g.failure("lock_poisoned");
-                    }
-                    return Err(Error::Other(format!("Lock poisoned: {}", e)));
+        let base_content = match self.load_snapshot_content(path, base_hash).await {
+            Ok(content) => content,
+            Err(e) => {
+                if let Some(g) = guard {
+                    g.failure("base_not_found");
                 }
-            };
-            let history = match histories.get(path) {
-                Some(h) => h,
-                None => {
-                    if let Some(g) = guard {
-                        g.failure("no_history");
-                    }
-                    return Err(Error::Other(format!("No history found for file: {}", path)));
-                }
-            };
-            match history.rollback_to(base_hash) {
-                Ok(c) => c,
-                Err(e) => {
-                    if let Some(g) = guard {
-                        g.failure("base_not_found");
-                    }
-                    return Err(e);
-                }
+                return Err(e);
             }
         };
 
@@ -1536,7 +1825,8 @@ impl FileTools {
         let max_depth = max_depth.unwrap_or(5).min(self.config.max_depth);
         let mut results = Vec::new();
 
-        let resolved_dir = self.resolve_path(directory)?;
+        let resolved_target = self.resolve_target(directory)?;
+        let resolved_dir = resolved_target.path.clone();
         if !resolved_dir.is_dir() {
             return Err(Error::Other(format!(
                 "{:?} is not a directory",
@@ -1578,10 +1868,13 @@ impl FileTools {
                 continue;
             }
 
-            let relative_path = match full_path.strip_prefix(&self.working_dir) {
+            let relative_path = match full_path.strip_prefix(&resolved_target.root_path) {
                 Ok(path) => path.display().to_string(),
                 Err(_) => continue,
             };
+            let relative_path = self
+                .roots
+                .qualify(&resolved_target.root_name, Path::new(&relative_path))?;
 
             if self.check_file_size(full_path).await.is_err() {
                 continue;
@@ -1691,58 +1984,8 @@ impl FileTools {
 
     /// Diff a file against a specific snapshot
     pub async fn diff_versions(&self, path: &str, hash1: &str, hash2: &str) -> Result<String> {
-        // Get store reference once for both lookups (async to avoid blocking)
-        let store_opt = self
-            .snapshot_store
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone());
-
-        // Get content for hash1
-        let persistent_content1 = if let Some(ref store) = store_opt {
-            store
-                .get_snapshot_async(path.to_string(), hash1.to_string())
-                .await
-                .ok()
-        } else {
-            None
-        };
-
-        let content1 = if let Some(c) = persistent_content1 {
-            c
-        } else {
-            let histories = self
-                .histories
-                .read()
-                .map_err(|e| Error::Other(format!("Lock poisoned: {}", e)))?;
-            let history = histories
-                .get(path)
-                .ok_or_else(|| Error::Other(format!("No history found for file: {}", path)))?;
-            history.rollback_to(hash1)?
-        };
-
-        // Get content for hash2
-        let persistent_content2 = if let Some(ref store) = store_opt {
-            store
-                .get_snapshot_async(path.to_string(), hash2.to_string())
-                .await
-                .ok()
-        } else {
-            None
-        };
-
-        let content2 = if let Some(c) = persistent_content2 {
-            c
-        } else {
-            let histories = self
-                .histories
-                .read()
-                .map_err(|e| Error::Other(format!("Lock poisoned: {}", e)))?;
-            let history = histories
-                .get(path)
-                .ok_or_else(|| Error::Other(format!("No history found for file: {}", path)))?;
-            history.rollback_to(hash2)?
-        };
+        let content1 = self.load_snapshot_content(path, hash1).await?;
+        let content2 = self.load_snapshot_content(path, hash2).await?;
 
         use diffy::create_patch;
         let patch = create_patch(&content1, &content2);
@@ -1812,7 +2055,9 @@ impl FileTools {
 
             while let Some(entry) = read_dir.next_entry().await.map_err(Error::io)? {
                 let entry_path = entry.path();
-                let relative_path = entry_path.to_str().unwrap_or("");
+                let Some(relative_path) = entry_path.to_str() else {
+                    continue;
+                };
 
                 if let Ok(child) = self
                     .build_tree_recursive(relative_path, current_depth + 1, max_depth)
@@ -1836,8 +2081,17 @@ impl FileTools {
 
     /// Get git status for the working directory using gix
     pub async fn git_status(&self) -> Result<GitStatusInfo> {
+        self.git_status_for_root(None).await
+    }
+
+    /// Get git status for a selected root.
+    pub async fn git_status_for_root(&self, root: Option<&str>) -> Result<GitStatusInfo> {
+        let root_path = match root {
+            Some(selector) => self.roots.resolve_root_selector(selector)?.path,
+            None => self.roots.default_path().to_path_buf(),
+        };
         // Try to discover the repository
-        let repo = match gix::discover(&self.working_dir) {
+        let repo = match gix::discover(&root_path) {
             Ok(r) => r,
             Err(_) => {
                 // Any discover error means no repo (or not accessible)
@@ -1859,46 +2113,35 @@ impl FileTools {
             .flatten()
             .map(|name| name.shorten().to_string());
 
+        use gix::diff::index::Change;
+        use gix::status::{Item, index_worktree::iter::Summary};
         let mut modified = Vec::new();
-        let added = Vec::new();
+        let mut added = Vec::new();
         let mut deleted = Vec::new();
         let mut untracked = Vec::new();
-
-        // Use gix status API for high-performance, accurate status
-        if let Ok(status_platform) = repo.status(gix::progress::Discard) {
-            // Configure to show untracked files
-            let status_platform = status_platform.index_worktree_options_mut(|opts| {
-                opts.dirwalk_options = repo.dirwalk_options().ok();
-            });
-
-            // Index vs Worktree (Modified, Deleted, Untracked)
-            // Use the combined iterator approach if available, otherwise just worktree
-            if let Ok(mut index_worktree_iter) =
-                status_platform.into_index_worktree_iter(Vec::new())
-            {
-                for item in index_worktree_iter.by_ref().flatten() {
-                    let path = item.rela_path().to_string();
-                    if path.starts_with(".git") {
-                        continue;
-                    }
-
-                    if let Some(summary) = item.summary() {
-                        use gix::status::index_worktree::iter::Summary;
-                        match summary {
-                            Summary::Modified
-                            | Summary::TypeChange
-                            | Summary::Renamed
-                            | Summary::Copied => modified.push(path),
-                            Summary::Added => untracked.push(path),
-                            Summary::Removed => deleted.push(path),
-                            _ => {}
-                        }
-                    }
-                }
+        let status = repo
+            .status(gix::progress::Discard)
+            .and_then(|platform| platform.into_iter(Vec::new()))
+            .map_err(|e| Error::Other(format!("Cannot read Git status: {e}")))?;
+        for item in status {
+            let item =
+                item.map_err(|e| Error::Other(format!("Cannot read Git status entry: {e}")))?;
+            let path = item.location().to_string();
+            match item {
+                Item::TreeIndex(Change::Addition { .. }) => added.push(path),
+                Item::TreeIndex(Change::Deletion { .. }) => deleted.push(path),
+                Item::TreeIndex(_) => modified.push(path),
+                Item::IndexWorktree(change) => match change.summary() {
+                    Some(Summary::Added) => untracked.push(path),
+                    Some(Summary::Removed) => deleted.push(path),
+                    Some(Summary::IntentToAdd) => added.push(path),
+                    Some(_) => modified.push(path),
+                    None => {}
+                },
             }
         }
-
-        // Deduplicate and sort
+        added.sort();
+        added.dedup();
         modified.sort();
         modified.dedup();
         deleted.sort();
@@ -1933,14 +2176,32 @@ impl FileTools {
 
         let files = if let Some(patterns) = filters {
             let mut all_files = Vec::new();
-            for pattern in patterns {
-                all_files.extend(self.list_files_recursive(Some(pattern), None).await?);
+            for root in self.roots.list() {
+                for pattern in &patterns {
+                    all_files.extend(
+                        self.list_files_recursive_for_root(
+                            Some(&root.name),
+                            Some(pattern.clone()),
+                            None,
+                        )
+                        .await?,
+                    );
+                }
             }
             all_files.sort();
             all_files.dedup();
             all_files
         } else {
-            self.list_files_recursive(None, None).await?
+            let mut all_files = Vec::new();
+            for root in self.roots.list() {
+                all_files.extend(
+                    self.list_files_recursive_for_root(Some(&root.name), None, None)
+                        .await?,
+                );
+            }
+            all_files.sort();
+            all_files.dedup();
+            all_files
         };
 
         if files.len() > self.config.max_batch_files {
@@ -1958,12 +2219,10 @@ impl FileTools {
             file_hashes.push((file_path.clone(), hash));
         }
 
-        // Create composite hash
-        let composite_data: String = file_hashes
-            .iter()
-            .map(|(p, h)| format!("{}:{}", p, h))
-            .collect::<Vec<_>>()
-            .join(",");
+        // Serialize the complete path/hash pairs so paths containing
+        // separators cannot make two different manifests hash identically.
+        let composite_data = serde_json::to_string(&file_hashes)
+            .map_err(|e| Error::Other(format!("Failed to serialize workspace manifest: {e}")))?;
         let workspace_hash = compute_hash(&composite_data);
 
         store
@@ -2068,9 +2327,28 @@ impl FileTools {
         pattern: Option<String>,
         options: Option<ListFilesOptions>,
     ) -> Result<Vec<String>> {
+        self.list_files_recursive_for_root(None, pattern, options)
+            .await
+    }
+
+    /// List files recursively under one root selector.
+    pub async fn list_files_recursive_for_root(
+        &self,
+        root: Option<&str>,
+        pattern: Option<String>,
+        options: Option<ListFilesOptions>,
+    ) -> Result<Vec<String>> {
         let opts = options.unwrap_or_default();
         let max_depth = opts.max_depth.unwrap_or(10).min(self.config.max_depth);
-        let base_path = &self.working_dir;
+        let target = match root {
+            Some(selector) => self.roots.resolve_root_selector(selector)?,
+            None => self
+                .roots
+                .resolve_named_root(self.roots.default_root_name())?,
+        };
+        let root_name = target.root_name;
+        let root_path = target.root_path;
+        let base_path = target.path;
         let matcher = pattern
             .as_deref()
             .map(|pattern| {
@@ -2080,100 +2358,99 @@ impl FileTools {
             })
             .transpose()?;
 
+        if matches!((opts.min_size_bytes, opts.max_size_bytes), (Some(min), Some(max)) if min > max)
+        {
+            return Err(Error::Other("min_size_bytes exceeds max_size_bytes".into()));
+        }
+        let mut excludes = globset::GlobSetBuilder::new();
+        for glob in &opts.exclude {
+            excludes.add(
+                Glob::new(glob)
+                    .map_err(|e| Error::Other(format!("Invalid exclusion glob: {e}")))?,
+            );
+        }
+        let excludes = excludes.build().map_err(|e| Error::Other(e.to_string()))?;
+        let mut files = Vec::new();
+        let mut collect = |path: &std::path::Path| -> Result<()> {
+            let relative = path.strip_prefix(&base_path).unwrap_or(path);
+            if matcher.as_ref().is_some_and(|m| !m.is_match(relative))
+                || excludes.is_match(relative)
+                || opts.file_types.as_ref().is_some_and(|types| {
+                    !path
+                        .extension()
+                        .is_some_and(|ext| types.iter().any(|t| ext == t.as_str()))
+                })
+            {
+                return Ok(());
+            }
+            if opts.min_size_bytes.is_some() || opts.max_size_bytes.is_some() {
+                let Ok(metadata) = path.symlink_metadata() else {
+                    return Ok(());
+                };
+                if !metadata.is_file()
+                    || opts.min_size_bytes.is_some_and(|min| metadata.len() < min)
+                    || opts.max_size_bytes.is_some_and(|max| metadata.len() > max)
+                {
+                    return Ok(());
+                }
+            }
+            if let Ok(rel_path) = path.strip_prefix(&root_path) {
+                files.push(self.roots.qualify(&root_name, rel_path)?);
+            }
+            Ok(())
+        };
+
         if opts.respect_gitignore {
-            let mut builder = WalkBuilder::new(base_path);
+            let mut builder = WalkBuilder::new(&base_path);
             builder
                 .hidden(!opts.include_hidden)
                 .git_ignore(true)
                 .git_exclude(true)
                 .max_depth(Some(max_depth));
-
-            let walker = builder.build();
-            let mut files = Vec::new();
-
-            for entry in walker {
-                match entry {
-                    Ok(entry) => {
-                        if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                            let path = entry.path();
-
-                            if let Some(ref types) = opts.file_types {
-                                if let Some(ext) = path.extension() {
-                                    let ext_str = ext.to_string_lossy();
-                                    if !types.iter().any(|t| t == &ext_str) {
-                                        continue;
-                                    }
-                                } else {
-                                    continue;
-                                }
-                            }
-
-                            if let Some(ref matcher) = matcher {
-                                let rel_path = path.strip_prefix(base_path).unwrap_or(path);
-                                if !matcher.is_match(rel_path) {
-                                    continue;
-                                }
-                            }
-
-                            if let Ok(rel_path) = path.strip_prefix(base_path) {
-                                files.push(rel_path.display().to_string());
-                            }
-                        }
-                    }
-                    Err(_) => continue,
+            for entry in builder.build().flatten() {
+                if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    collect(entry.path())?;
                 }
             }
-
-            Ok(files)
         } else {
-            // Don't follow symlinks to prevent escaping the working directory
-            let walker = WalkDir::new(base_path)
+            let walker = WalkDir::new(&base_path)
                 .max_depth(max_depth)
                 .follow_links(false);
-            let mut files = Vec::new();
-
-            for entry in walker.into_iter().filter_map(|e| e.ok()) {
-                if entry.file_type().is_file() {
-                    let path = entry.path();
-
-                    if !opts.include_hidden
-                        && let Some(file_name) = path.file_name()
-                        && file_name.to_string_lossy().starts_with('.')
-                    {
-                        continue;
-                    }
-
-                    if let Some(ref types) = opts.file_types {
-                        if let Some(ext) = path.extension() {
-                            let ext_str = ext.to_string_lossy();
-                            if !types.iter().any(|t| t == &ext_str) {
-                                continue;
-                            }
-                        } else {
-                            continue;
-                        }
-                    }
-
-                    if let Some(ref matcher) = matcher {
-                        let rel_path = path.strip_prefix(base_path).unwrap_or(path);
-                        if !matcher.is_match(rel_path) {
-                            continue;
-                        }
-                    }
-
-                    if let Ok(rel_path) = path.strip_prefix(base_path) {
-                        files.push(rel_path.display().to_string());
-                    }
+            for entry in walker.into_iter().flatten() {
+                if entry.file_type().is_file()
+                    && (opts.include_hidden
+                        || !entry.file_name().to_string_lossy().starts_with('.'))
+                {
+                    collect(entry.path())?;
                 }
             }
-
-            Ok(files)
         }
+        if opts.offset > 0 || opts.limit.is_some() {
+            files.sort_unstable();
+            files = files
+                .into_iter()
+                .skip(opts.offset)
+                .take(opts.limit.unwrap_or(usize::MAX))
+                .collect();
+        }
+        Ok(files)
     }
 
     /// Find and replace across multiple files
     pub async fn find_and_replace(
         &self,
+        pattern: String,
+        replacement: String,
+        options: Option<FindAndReplaceOptions>,
+    ) -> Result<FindAndReplaceResult> {
+        self.find_and_replace_for_root(None, pattern, replacement, options)
+            .await
+    }
+
+    /// Find and replace across files discovered under one root.
+    pub async fn find_and_replace_for_root(
+        &self,
+        root: Option<&str>,
         pattern: String,
         replacement: String,
         options: Option<FindAndReplaceOptions>,
@@ -2184,6 +2461,20 @@ impl FileTools {
             return Err(Error::Other("Search pattern cannot be empty".to_string()));
         }
 
+        let mut expression = if opts.regex {
+            pattern
+        } else {
+            regex::escape(&pattern)
+        };
+        if opts.whole_word {
+            expression = format!(r"\b(?:{expression})\b");
+        }
+        let matcher = regex::RegexBuilder::new(&expression)
+            .case_insensitive(!opts.case_sensitive)
+            .build()
+            .map_err(|error| Error::InvalidInput {
+                message: format!("Invalid search pattern: {error}"),
+            })?;
         let mut files_scanned = 0;
         let mut files_modified = 0;
         let mut total_replacements = 0;
@@ -2193,7 +2484,7 @@ impl FileTools {
         let mut all_files = Vec::new();
         for path_pattern in &opts.paths {
             match self
-                .list_files_recursive(Some(path_pattern.clone()), None)
+                .list_files_recursive_for_root(root, Some(path_pattern.clone()), None)
                 .await
             {
                 Ok(files) => all_files.extend(files),
@@ -2204,7 +2495,10 @@ impl FileTools {
         all_files.sort();
         all_files.dedup();
 
-        let max_files = opts.max_files.unwrap_or(self.config.max_batch_files);
+        let max_files = opts
+            .max_files
+            .unwrap_or(self.config.max_batch_files)
+            .min(self.config.max_batch_files);
         if all_files.len() > max_files {
             all_files.truncate(max_files);
         }
@@ -2222,104 +2516,27 @@ impl FileTools {
 
             let old_hash = compute_hash(&content);
 
-            let (new_content, replacements) = if opts.regex {
-                let regex_pattern = if opts.whole_word {
-                    format!(r"\b(?:{})\b", pattern)
+            let mut new_content = String::with_capacity(content.len());
+            let mut cursor = 0;
+            let mut replacements = 0;
+            for captures in matcher.captures_iter(&content) {
+                let matched = captures.get(0).expect("capture zero is the entire match");
+                new_content.push_str(&content[cursor..matched.start()]);
+                if opts.regex {
+                    captures.expand(&replacement, &mut new_content);
                 } else {
-                    pattern.clone()
-                };
-                match regex::Regex::new(&regex_pattern) {
-                    Ok(re) => {
-                        let replaced = re.replace_all(&content, replacement.as_str());
-                        let count = if replaced != content {
-                            re.find_iter(&content).count()
-                        } else {
-                            0
-                        };
-                        (replaced.into_owned(), count)
-                    }
-                    Err(e) => {
-                        errors.push(format!("Invalid regex: {}", e));
-                        break;
-                    }
+                    new_content.push_str(&replacement);
                 }
-            } else if opts.whole_word {
-                let regex_pattern = format!(r"\b{}\b", regex::escape(&pattern));
-                match regex::RegexBuilder::new(&regex_pattern)
-                    .case_insensitive(!opts.case_sensitive)
-                    .build()
-                {
-                    Ok(re) => {
-                        let count = re.find_iter(&content).count();
-                        if count > 0 {
-                            let replaced = re
-                                .replace_all(&content, regex::NoExpand(&replacement))
-                                .into_owned();
-                            (replaced, count)
-                        } else {
-                            (content, 0)
-                        }
-                    }
-                    Err(e) => {
-                        errors.push(format!("Invalid whole-word pattern: {}", e));
-                        break;
-                    }
-                }
-            } else {
-                // Perform case-sensitive or case-insensitive replace
-                let (replaced, count) = if opts.case_sensitive {
-                    let count = content.matches(&pattern).count();
-                    if count > 0 {
-                        (content.replace(&pattern, &replacement), count)
-                    } else {
-                        (content, 0)
-                    }
-                } else {
-                    // Case-insensitive: use character-based iteration to avoid
-                    // allocating a full lowercase copy of the content.
-                    // This is O(n * pattern_len) but avoids O(n) extra memory.
-                    let pattern_lower = pattern.to_lowercase();
-                    let pattern_char_count = pattern.chars().count();
-                    let mut result = String::with_capacity(content.len());
-                    let mut remaining = content.as_str();
-                    let mut count = 0usize;
-
-                    while !remaining.is_empty() {
-                        // Check if remaining starts with pattern (case-insensitive)
-                        // Only collect enough chars to compare with pattern
-                        let remaining_prefix: String =
-                            remaining.chars().take(pattern_char_count).collect();
-
-                        if remaining_prefix.to_lowercase() == pattern_lower {
-                            // Found a match - append replacement and skip pattern
-                            result.push_str(&replacement);
-                            count += 1;
-                            // Skip the matched characters in the original
-                            let skip_bytes: usize = remaining
-                                .chars()
-                                .take(pattern_char_count)
-                                .map(|c| c.len_utf8())
-                                .sum();
-                            remaining = &remaining[skip_bytes..];
-                        } else {
-                            // No match - copy first character and continue
-                            if let Some(c) = remaining.chars().next() {
-                                result.push(c);
-                                remaining = &remaining[c.len_utf8()..];
-                            }
-                        }
-                    }
-
-                    if count > 0 {
-                        (result, count)
-                    } else {
-                        (content, 0)
-                    }
-                };
-                (replaced, count)
-            };
-
-            if replacements > 0 {
+                self.check_write_size(new_content.len())?;
+                cursor = matched.end();
+                replacements += 1;
+            }
+            if replacements == 0 {
+                continue;
+            }
+            new_content.push_str(&content[cursor..]);
+            self.check_write_size(new_content.len())?;
+            if new_content != content {
                 let new_hash = compute_hash(&new_content);
 
                 if !opts.dry_run
@@ -2359,77 +2576,23 @@ impl FileTools {
         destination: String,
         options: Option<BulkOperationOptions>,
     ) -> Result<BulkOperationResult> {
+        self.bulk_move_for_root(None, pattern, destination, options)
+            .await
+    }
+
+    /// Bulk move files discovered under one root.
+    pub async fn bulk_move_for_root(
+        &self,
+        root: Option<&str>,
+        pattern: String,
+        destination: String,
+        options: Option<BulkOperationOptions>,
+    ) -> Result<BulkOperationResult> {
         let opts = options.unwrap_or_default();
-        let files = self.list_files_recursive(Some(pattern), None).await?;
-
-        let max_files = opts
-            .max_files
-            .unwrap_or(100)
-            .min(self.config.max_batch_files);
-        let files_to_process = &files[..files.len().min(max_files)];
-
-        let mut operations = Vec::with_capacity(files_to_process.len());
-        let mut errors = Vec::new();
-        let mut succeeded = 0;
-        let mut failed = 0;
-
-        for source_path in files_to_process {
-            let source_file_name = PathBuf::from(source_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(source_path)
-                .to_string();
-
-            let dest_path = format!("{}/{}", destination.trim_end_matches('/'), source_file_name);
-
-            if opts.create_snapshots && !opts.dry_run {
-                let _ = self
-                    .snapshot(source_path, Some("Before bulk move".to_string()))
-                    .await;
-            }
-
-            if !opts.dry_run {
-                match self.move_file(source_path, &dest_path).await {
-                    Ok(_) => {
-                        succeeded += 1;
-                        operations.push(BulkOpDetails {
-                            source: source_path.clone(),
-                            destination: Some(dest_path),
-                            success: true,
-                            error: None,
-                        });
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        let error_msg = format!("{}: {}", source_path, e);
-                        errors.push(error_msg.clone());
-                        operations.push(BulkOpDetails {
-                            source: source_path.clone(),
-                            destination: Some(dest_path),
-                            success: false,
-                            error: Some(error_msg),
-                        });
-                    }
-                }
-            } else {
-                operations.push(BulkOpDetails {
-                    source: source_path.clone(),
-                    destination: Some(dest_path),
-                    success: true,
-                    error: None,
-                });
-                succeeded += 1;
-            }
-        }
-
-        Ok(BulkOperationResult {
-            success: errors.is_empty(),
-            files_processed: files_to_process.len(),
-            files_succeeded: succeeded,
-            files_failed: failed,
-            operations,
-            errors,
-        })
+        let plan = self
+            .plan_bulk(root, pattern, Some(destination), &opts)
+            .await?;
+        self.apply_bulk(plan, &opts).await
     }
 
     /// Bulk delete files matching a pattern
@@ -2438,66 +2601,150 @@ impl FileTools {
         pattern: String,
         options: Option<BulkOperationOptions>,
     ) -> Result<BulkOperationResult> {
+        self.bulk_delete_for_root(None, pattern, options).await
+    }
+
+    /// Bulk delete files discovered under one root.
+    pub async fn bulk_delete_for_root(
+        &self,
+        root: Option<&str>,
+        pattern: String,
+        options: Option<BulkOperationOptions>,
+    ) -> Result<BulkOperationResult> {
         let opts = options.unwrap_or_default();
-        let files = self.list_files_recursive(Some(pattern), None).await?;
+        let plan = self.plan_bulk(root, pattern, None, &opts).await?;
+        self.apply_bulk(plan, &opts).await
+    }
 
-        let max_files = opts
-            .max_files
-            .unwrap_or(100)
-            .min(self.config.max_batch_files);
-        let files_to_process = &files[..files.len().min(max_files)];
-
-        let mut operations = Vec::with_capacity(files_to_process.len());
-        let mut errors = Vec::new();
-        let mut succeeded = 0;
-        let mut failed = 0;
-
-        for file_path in files_to_process {
-            if opts.create_snapshots && !opts.dry_run {
-                let _ = self
-                    .snapshot(file_path, Some("Before bulk delete".to_string()))
-                    .await;
+    // Freeze the ordered, capped set before requesting permission. Never
+    // rescan a glob after approval, as that could include newly created files.
+    pub(crate) async fn plan_bulk(
+        &self,
+        root: Option<&str>,
+        pattern: String,
+        destination: Option<String>,
+        opts: &BulkOperationOptions,
+    ) -> Result<Vec<BulkOpDetails>> {
+        let mut files = self
+            .list_files_recursive_for_root(root, Some(pattern), None)
+            .await?;
+        files.sort();
+        files.truncate(
+            opts.max_files
+                .unwrap_or(100)
+                .min(self.config.max_batch_files),
+        );
+        let destination = match destination {
+            Some(dir) => {
+                if dir.is_empty() {
+                    return Err(Error::InvalidInput {
+                        message: "Destination cannot be empty".into(),
+                    });
+                }
+                let path = if let Some(selector) = root
+                    && !dir.starts_with('@')
+                    && !Path::new(&dir).is_absolute()
+                {
+                    let target = self.roots.resolve_root_selector(selector)?;
+                    self.roots
+                        .qualify(&target.root_name, &target.relative_path.join(dir))?
+                } else {
+                    dir
+                };
+                let resolved = self.roots.resolve(&path)?;
+                if resolved.path.exists() && !resolved.path.is_dir() {
+                    return Err(Error::InvalidInput {
+                        message: format!("Destination is not a directory: {path}"),
+                    });
+                }
+                Some(resolved)
             }
+            None => None,
+        };
+        let mut targets = std::collections::HashSet::new();
+        let mut plan = Vec::with_capacity(files.len());
+        for source in files {
+            let destination = if let Some(dir) = &destination {
+                let name = Path::new(&source)
+                    .file_name()
+                    .ok_or_else(|| Error::InvalidInput {
+                        message: format!("Invalid source: {source}"),
+                    })?;
+                let dest = self
+                    .roots
+                    .qualify(&dir.root_name, &dir.relative_path.join(name))?;
+                let entry = self.resolve_entry_path(&dest)?;
+                if !targets.insert(entry.clone())
+                    || tokio::fs::try_exists(&entry).await.map_err(Error::io)?
+                    || entry.is_symlink()
+                {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "Bulk move would overwrite {dest}. Choose a different destination or narrow the pattern."
+                        ),
+                    });
+                }
+                Some(dest)
+            } else {
+                None
+            };
+            plan.push(BulkOpDetails {
+                source,
+                destination,
+                success: true,
+                error: None,
+            });
+        }
+        Ok(plan)
+    }
 
-            if !opts.dry_run {
-                match self.delete_file(file_path).await {
-                    Ok(_) => {
-                        succeeded += 1;
-                        operations.push(BulkOpDetails {
-                            source: file_path.clone(),
-                            destination: None,
-                            success: true,
-                            error: None,
-                        });
+    pub(crate) async fn apply_bulk(
+        &self,
+        mut operations: Vec<BulkOpDetails>,
+        opts: &BulkOperationOptions,
+    ) -> Result<BulkOperationResult> {
+        let mut errors = Vec::new();
+        if !opts.dry_run {
+            for op in &mut operations {
+                let result = async {
+                    if opts.create_snapshots {
+                        let action = if op.destination.is_some() {
+                            "move"
+                        } else {
+                            "delete"
+                        };
+                        self.snapshot(&op.source, Some(format!("Before bulk {action}")))
+                            .await?;
                     }
-                    Err(e) => {
-                        failed += 1;
-                        let error_msg = format!("{}: {}", file_path, e);
-                        errors.push(error_msg.clone());
-                        operations.push(BulkOpDetails {
-                            source: file_path.clone(),
-                            destination: None,
-                            success: false,
-                            error: Some(error_msg),
-                        });
+                    match &op.destination {
+                        Some(dest) => {
+                            let entry = self.resolve_entry_path(dest)?;
+                            if tokio::fs::try_exists(&entry).await.map_err(Error::io)?
+                                || entry.is_symlink()
+                            {
+                                return Err(Error::InvalidInput {
+                                    message: format!("Destination already exists: {dest}"),
+                                });
+                            }
+                            self.move_file(&op.source, dest).await
+                        }
+                        None => self.delete_file(&op.source).await.map(|_| ()),
                     }
                 }
-            } else {
-                operations.push(BulkOpDetails {
-                    source: file_path.clone(),
-                    destination: None,
-                    success: true,
-                    error: None,
-                });
-                succeeded += 1;
+                .await;
+                if let Err(error) = result {
+                    op.success = false;
+                    let message = format!("{}: {error}", op.source);
+                    op.error = Some(message.clone());
+                    errors.push(message);
+                }
             }
         }
-
         Ok(BulkOperationResult {
             success: errors.is_empty(),
-            files_processed: files_to_process.len(),
-            files_succeeded: succeeded,
-            files_failed: failed,
+            files_processed: operations.len(),
+            files_succeeded: operations.len() - errors.len(),
+            files_failed: errors.len(),
             operations,
             errors,
         })
@@ -2505,7 +2752,17 @@ impl FileTools {
 
     /// Find large files over a size threshold
     pub async fn find_large_files(&self, size_threshold_bytes: u64) -> Result<Vec<LargeFileInfo>> {
-        let all_files = self.list_files_recursive(None, None).await?;
+        self.find_large_files_for_root(None, size_threshold_bytes)
+            .await
+    }
+
+    /// Find large files under one root.
+    pub async fn find_large_files_for_root(
+        &self,
+        root: Option<&str>,
+        size_threshold_bytes: u64,
+    ) -> Result<Vec<LargeFileInfo>> {
+        let all_files = self.list_files_recursive_for_root(root, None, None).await?;
         let mut large_files = Vec::new();
 
         for file_path in all_files {
@@ -2530,7 +2787,15 @@ impl FileTools {
 
     /// Find duplicate files based on content hash
     pub async fn find_duplicates(&self) -> Result<DuplicateFilesResult> {
-        let all_files = self.list_files_recursive(None, None).await?;
+        self.find_duplicates_for_root(None).await
+    }
+
+    /// Find duplicate files under one root.
+    pub async fn find_duplicates_for_root(
+        &self,
+        root: Option<&str>,
+    ) -> Result<DuplicateFilesResult> {
+        let all_files = self.list_files_recursive_for_root(root, None, None).await?;
         let mut hash_map: HashMap<String, Vec<(String, u64)>> = HashMap::new();
 
         for file_path in all_files {
@@ -2728,6 +2993,41 @@ impl FileTools {
     ) -> Result<JsonSetResult> {
         let content = self.read_file(&path).await?;
         let old_hash = compute_hash(&content);
+
+        // Some MCP clients stringify object-valued arguments. Parse those
+        // strings back into JSON instead of writing a quoted string as the
+        // merged root value. Scalar patches are rejected because this tool's
+        // contract is an object/array merge update.
+        let updates = match updates {
+            serde_json::Value::String(raw) => match serde_json::from_str(&raw) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return Ok(JsonSetResult {
+                        success: false,
+                        old_hash: old_hash.clone(),
+                        new_hash: old_hash,
+                        error: Some(format!(
+                            "Invalid updates string: expected a JSON object or array (for example {{\"key\":\"value\"}}), but parsing failed: {error}"
+                        )),
+                    });
+                }
+            },
+            other => other,
+        };
+        if !matches!(
+            updates,
+            serde_json::Value::Object(_) | serde_json::Value::Array(_)
+        ) {
+            return Ok(JsonSetResult {
+                success: false,
+                old_hash: old_hash.clone(),
+                new_hash: old_hash,
+                error: Some(
+                    "Invalid updates: expected a JSON object or array; scalar strings/numbers/booleans/null are not supported"
+                        .to_string(),
+                ),
+            });
+        }
 
         let mut json: serde_json::Value = match serde_json::from_str(&content) {
             Ok(v) => v,
@@ -3068,7 +3368,8 @@ impl FileTools {
         let total_lines = self.count_file_lines(path).await?;
 
         // If file is small enough, just read it all
-        if total_lines <= head_lines + tail_lines {
+        if total_lines <= head_lines.saturating_add(tail_lines) {
+            self.check_file_size(&resolved).await?;
             let content = tokio::fs::read_to_string(&resolved)
                 .await
                 .map_err(Error::io)?;
@@ -3125,24 +3426,8 @@ impl FileTools {
 
     /// Write file in streaming mode (for large content)
     pub async fn write_file_streaming(&self, path: &str, chunks: Vec<String>) -> Result<()> {
-        let resolved = self.resolve_path(path)?;
-
-        if let Some(parent) = resolved.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(Error::io)?;
-        }
-
-        let mut file = tokio::fs::File::create(&resolved)
-            .await
-            .map_err(Error::io)?;
-
-        for chunk in chunks {
-            file.write_all(chunk.as_bytes()).await.map_err(Error::io)?;
-        }
-
-        file.flush().await.map_err(Error::io)?;
-        file.sync_all().await.map_err(Error::io)?;
-
-        Ok(())
+        self.check_write_size(chunks.iter().map(String::len).sum())?;
+        self.write_file(path, &chunks.concat()).await
     }
 }
 
@@ -3219,6 +3504,7 @@ pub struct TreeNode {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
+#[serde(deny_unknown_fields)]
 pub enum BatchEditOp {
     Edit {
         path: String,
@@ -3319,6 +3605,8 @@ pub struct FileSearchResult {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkingDirInfo {
     pub path: String,
+    pub root: String,
+    pub roots: Vec<RootInfo>,
     pub exists: bool,
     pub is_directory: bool,
     pub can_read: bool,
@@ -3328,12 +3616,24 @@ pub struct WorkingDirInfo {
     pub snapshot_store_status: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, turbomcp::schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(crate = "turbomcp::schemars")]
 pub struct ListFilesOptions {
     pub max_depth: Option<usize>,
     pub include_hidden: bool,
     pub respect_gitignore: bool,
     pub file_types: Option<Vec<String>>,
+    /// Exclusion globs relative to the selected directory.
+    pub exclude: Vec<String>,
+    /// Inclusive lower bound on file size.
+    pub min_size_bytes: Option<u64>,
+    /// Inclusive upper bound on file size.
+    pub max_size_bytes: Option<u64>,
+    /// Skip this many matching paths in lexical order.
+    pub offset: usize,
+    /// Return at most this many matching paths in lexical order.
+    pub limit: Option<usize>,
 }
 
 impl Default for ListFilesOptions {
@@ -3343,6 +3643,11 @@ impl Default for ListFilesOptions {
             include_hidden: false,
             respect_gitignore: true,
             file_types: None,
+            exclude: Vec::new(),
+            min_size_bytes: None,
+            max_size_bytes: None,
+            offset: 0,
+            limit: None,
         }
     }
 }
@@ -3365,7 +3670,9 @@ pub struct FileReplaceChange {
     pub new_hash: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, turbomcp::schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(crate = "turbomcp::schemars")]
 pub struct FindAndReplaceOptions {
     pub paths: Vec<String>,
     pub case_sensitive: bool,
@@ -3412,7 +3719,9 @@ pub struct JsonSetResult {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, turbomcp::schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(crate = "turbomcp::schemars")]
 pub struct BulkOperationOptions {
     pub dry_run: bool,
     pub max_files: Option<usize>,
@@ -3509,63 +3818,6 @@ fn ceil_char_boundary(content: &str, mut idx: usize) -> usize {
         idx += 1;
     }
     idx
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(Component::RootDir),
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::CurDir => {}
-            Component::Normal(name) => normalized.push(name),
-        }
-    }
-    normalized
-}
-
-fn canonicalize_with_missing(path: &Path, working_dir: &Path) -> Result<PathBuf> {
-    let mut ancestor = path.to_path_buf();
-    let mut suffix = Vec::new();
-
-    loop {
-        match ancestor.canonicalize() {
-            Ok(mut canonical) => {
-                for component in suffix.iter().rev() {
-                    canonical.push(component);
-                }
-                if canonical.starts_with(working_dir) {
-                    return Ok(canonical);
-                }
-                return Err(Error::path_traversal(canonical));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // `canonicalize` cannot resolve a broken symlink. Do not let
-                // a write follow it later.
-                if ancestor
-                    .symlink_metadata()
-                    .map(|metadata| metadata.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    return Err(Error::path_traversal(path.to_path_buf()));
-                }
-
-                let Some(name) = ancestor.file_name() else {
-                    return Err(Error::path_traversal(path.to_path_buf()));
-                };
-                suffix.push(name.to_os_string());
-                if !ancestor.pop() {
-                    return Err(Error::path_traversal(path.to_path_buf()));
-                }
-            }
-            Err(error) => return Err(Error::io(error)),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3698,5 +3950,244 @@ mod tests {
                 panic!("Snapshot store should not be disabled");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_directory_symlink_cannot_create_outside_workspace() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let outside_target = outside.path().join("new-state");
+        std::os::unix::fs::symlink(&outside_target, workspace.path().join(".turboedit")).unwrap();
+
+        let tools = FileTools::new(workspace.path());
+
+        assert!(!outside_target.exists());
+        assert!(matches!(
+            tools.snapshot_store_status(),
+            SnapshotStoreStatus::InMemory(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_storage_is_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        let _tools = FileTools::new(workspace.path());
+
+        let directory_mode = std::fs::metadata(workspace.path().join(".turboedit"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let database_mode = std::fs::metadata(workspace.path().join(".turboedit/snapshots.db"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(directory_mode, 0o700);
+        assert_eq!(database_mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_write_file_is_atomic_and_preserves_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("config.txt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o751)).unwrap();
+
+        let tools = FileTools::new(temp_dir.path());
+        tools.write_file("config.txt", "new").await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o751);
+
+        let temporary_files: Vec<_> = std::fs::read_dir(temp_dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(".config.txt.") && name.ends_with(".tmp")
+            })
+            .collect();
+        assert!(temporary_files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn json_merge_accepts_stringified_object_updates() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let tools = FileTools::new(temp_dir.path());
+        tools
+            .write_file(
+                "config.json",
+                r#"{"name":"demo","nested":{"a":1},"remove":true}"#,
+            )
+            .await
+            .unwrap();
+
+        let result = tools
+            .json_merge(
+                "config.json".to_string(),
+                serde_json::Value::String(r#"{"nested":{"b":2},"remove":null}"#.to_string()),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let merged: serde_json::Value =
+            serde_json::from_str(&tools.read_file("config.json").await.unwrap()).unwrap();
+        assert_eq!(merged["name"], "demo");
+        assert_eq!(merged["nested"], serde_json::json!({"a": 1, "b": 2}));
+        assert!(merged.get("remove").is_none());
+    }
+
+    #[tokio::test]
+    async fn json_merge_rejects_scalar_string_updates() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let tools = FileTools::new(temp_dir.path());
+        tools
+            .write_file("config.json", r#"{"name":"demo"}"#)
+            .await
+            .unwrap();
+
+        let result = tools
+            .json_merge(
+                "config.json".to_string(),
+                serde_json::Value::String("not a JSON object".to_string()),
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("expected a JSON object or array")
+        );
+        assert_eq!(
+            tools.read_file("config.json").await.unwrap(),
+            r#"{"name":"demo"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn mutation_hashes_resolve_without_polluting_snapshot_lists() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let tools = FileTools::new(temp_dir.path());
+        tools.write_file("doc.txt", "one\n").await.unwrap();
+        assert!(tools.list_snapshots("doc.txt").await.unwrap().is_empty());
+
+        let edited = tools
+            .edit_file(
+                "doc.txt",
+                "<<<<<<< SEARCH\none\n=======\ntwo\n>>>>>>> REPLACE",
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let diff = tools
+            .diff_versions("doc.txt", &edited.old_hash, &edited.new_hash)
+            .await
+            .unwrap();
+        assert!(diff.contains("-one"));
+        assert!(diff.contains("+two"));
+        assert!(tools.list_snapshots("doc.txt").await.unwrap().is_empty());
+
+        let patch = tools.create_patch("doc.txt", "two\nthree\n").await.unwrap();
+        let applied = tools.apply_patch("doc.txt", &patch).await.unwrap();
+        assert_eq!(
+            tools
+                .load_snapshot_content("doc.txt", &applied.new_hash)
+                .await
+                .unwrap(),
+            "two\nthree\n"
+        );
+        assert!(
+            tools
+                .diff_versions("doc.txt", &applied.old_hash, &applied.new_hash)
+                .await
+                .unwrap()
+                .contains("+three")
+        );
+        assert!(
+            tools
+                .merge_file("doc.txt", &applied.new_hash, "two\nthree\ntheir\n")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn output_limits_and_regex_case_apply_to_previews_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = FileTools::with_config(
+            dir.path(),
+            FileToolsConfig {
+                max_file_size: 8,
+                ..Default::default()
+            },
+        );
+        assert!(tools.write_file("new/file", "123456789").await.is_err());
+        assert!(!dir.path().join("new").exists());
+        tools.write_file("a.txt", "Aa a").await.unwrap();
+        let opts = FindAndReplaceOptions {
+            regex: true,
+            case_sensitive: false,
+            paths: vec!["*.txt".into()],
+            ..Default::default()
+        };
+        for dry_run in [true, false] {
+            assert!(
+                tools
+                    .find_and_replace(
+                        "(a)".into(),
+                        "$1$1$1".into(),
+                        Some(FindAndReplaceOptions {
+                            dry_run,
+                            ..opts.clone()
+                        })
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(tools.read_file("a.txt").await.unwrap(), "Aa a");
+        }
+        let result = tools
+            .find_and_replace("a".into(), "x".into(), Some(opts))
+            .await
+            .unwrap();
+        assert_eq!(result.total_replacements, 3);
+        assert_eq!(tools.read_file("a.txt").await.unwrap(), "xx x");
+    }
+
+    #[test]
+    fn snapshot_ignore_covers_sidecars_and_preserves_custom_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let ignore = dir.path().join(".turboedit/.gitignore");
+        drop(FileTools::new(dir.path()));
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(ignore.parent().unwrap());
+        assert!(builder.add(&ignore).is_none());
+        let rules = builder.build().unwrap();
+        for name in [
+            "snapshots.db",
+            "snapshots.db-shm",
+            "snapshots.db-wal",
+            "snapshots.db-journal",
+        ] {
+            assert!(rules.matched(name, false).is_ignore(), "{name}");
+        }
+        std::fs::write(&ignore, "custom").unwrap();
+        drop(FileTools::new(dir.path()));
+        assert_eq!(std::fs::read_to_string(ignore).unwrap(), "custom");
     }
 }
