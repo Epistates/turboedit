@@ -71,7 +71,9 @@ async fn grouped_workflow_over_stdio() {
 
 async fn workflow(legacy: bool) {
     let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_turboedit"))
+        .env("TURBOEDIT_CONFIG_DIR", state.path())
         .arg("--working-dir")
         .arg(dir.path())
         .arg("serve")
@@ -181,8 +183,10 @@ async fn workflow(legacy: bool) {
 #[test]
 fn strict_policy_denies_exec_and_conflicting_flags() {
     let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
     let invoke = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_turboedit"))
+            .env("TURBOEDIT_CONFIG_DIR", state.path())
             .env_remove("TURBOEDIT_AUTO_APPROVE")
             .env_remove("TURBOEDIT_DEFAULT_ROOT")
             .arg("--working-dir")
@@ -204,4 +208,213 @@ fn strict_policy_denies_exec_and_conflicting_flags() {
     let policy: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(policy["data"]["policy"]["default"], "deny");
     assert_eq!(policy["data"]["policy"]["allowlist"], json!([]));
+}
+
+#[tokio::test]
+async fn read_only_profile_rejects_mutations_over_stdio() {
+    let project = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let file = project.path().join("data.json");
+    std::fs::write(&file, "{}").unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_turboedit"));
+        cmd.current_dir(project.path())
+            .env("TURBOEDIT_CONFIG_DIR", config.path())
+            .env_remove("TURBOEDIT_AUTO_APPROVE")
+            .env_remove("TURBOEDIT_ALLOW_RUNTIME_ROOTS")
+            .env_remove("TURBOEDIT_DEFAULT_ROOT")
+            .env_remove("TURBOEDIT_WORKING_DIR")
+            .env_remove("TURBOEDIT_ISOLATION");
+        cmd
+    };
+    let created = command()
+        .args(["profile", "create", "docs"])
+        .output()
+        .await
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    for legacy in [false, true] {
+        let mut child = command()
+            .args(["serve", "--profile", "docs"])
+            .args(legacy.then_some("--legacy-tools"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut client = Client {
+            stdin: child.stdin.take().unwrap(),
+            replies: BufReader::new(child.stdout.take().unwrap()).lines(),
+            id: 0,
+        };
+        tokio::time::timeout(Duration::from_secs(15), async move {
+            client
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion":"2025-11-25","capabilities":{"elicitation":{"form":{}}},
+                        "clientInfo":{"name":"regression","version":"1"}
+                    }),
+                )
+                .await;
+            client.request("notifications/initialized", json!({})).await;
+
+            let path = "data.json";
+            if !legacy {
+                let data = client
+                    .call("read", json!({"command":"file","path":path}))
+                    .await;
+                assert_eq!(data["content"], "{}");
+                client
+                    .call(
+                        "write",
+                        json!({"command":"file","path":path,"content":"new","dry_run":true}),
+                    )
+                    .await;
+                let health = client.call("system", json!({"command":"health"})).await;
+                assert_eq!(health["policy"]["access"], "read-only");
+                assert_eq!(health["snapshot_store"]["type"], "disabled");
+                let info = client.call("workspace", json!({"command":"cwd"})).await;
+                assert_eq!(info["can_write"], false);
+            }
+            for (group, action, tool, mut args) in [
+                (
+                    "write",
+                    "file",
+                    "write_file",
+                    json!({"path":path,"content":"new"}),
+                ),
+                (
+                    "write",
+                    "insert",
+                    "insert_lines",
+                    json!({"path":path,"line":1,"content":"new"}),
+                ),
+                (
+                    "edit",
+                    "file",
+                    "edit_file",
+                    json!({"path":path,"edits":"invalid"}),
+                ),
+                (
+                    "edit",
+                    "replace",
+                    "find_and_replace",
+                    json!({"pattern":"{}","replacement":"new"}),
+                ),
+                (
+                    "json",
+                    "merge",
+                    "json_merge",
+                    json!({"path":path,"updates":{"a":1}}),
+                ),
+                (
+                    "json",
+                    "set",
+                    "json_set",
+                    json!({"path":path,"json_path":"$.a","value":1}),
+                ),
+                (
+                    "batch",
+                    "edit",
+                    "batch_edit",
+                    json!({"operations":[{"type":"delete","path":path}]}),
+                ),
+                ("file", "delete", "delete_file", json!({"path":path})),
+                (
+                    "file",
+                    "move",
+                    "move_file",
+                    json!({"from":path,"to":"other"}),
+                ),
+                (
+                    "file",
+                    "copy",
+                    "copy_file",
+                    json!({"from":path,"to":"other"}),
+                ),
+                (
+                    "directory",
+                    "create",
+                    "create_directory",
+                    json!({"path":"other"}),
+                ),
+                (
+                    "patch",
+                    "apply",
+                    "apply_patch",
+                    json!({"path":path,"patch":""}),
+                ),
+                (
+                    "patch",
+                    "merge",
+                    "merge_file",
+                    json!({"path":path,"base_hash":"abc","their_content":"new"}),
+                ),
+                (
+                    "bulk",
+                    "move",
+                    "bulk_move",
+                    json!({"pattern":"*.json","destination":"other"}),
+                ),
+                ("bulk", "delete", "bulk_delete", json!({"pattern":"*.json"})),
+                ("snapshot", "create", "snapshot", json!({"path":path})),
+                (
+                    "snapshot",
+                    "restore",
+                    "rollback",
+                    json!({"path":path,"hash":"abc"}),
+                ),
+                ("snapshot", "clear", "clear_history", json!({"path":path})),
+                (
+                    "snapshot",
+                    "workspace_create",
+                    "create_workspace_snapshot",
+                    json!({"message":"test"}),
+                ),
+                (
+                    "snapshot",
+                    "workspace_restore",
+                    "restore_workspace_snapshot",
+                    json!({"workspace_hash":"abc"}),
+                ),
+                ("git_write", "add", "git_add", json!({"paths":[path]})),
+                ("git_read", "diff", "git_diff", json!({})),
+                ("exec", "", "exec", json!({"command":"echo","argv":[]})),
+            ] {
+                let name = if legacy || action.is_empty() {
+                    tool
+                } else {
+                    args["command"] = action.into();
+                    group
+                };
+                let result = client
+                    .request(
+                        "tools/call",
+                        json!({
+                            "name":format!("turboedit__{name}"),"arguments":args
+                        }),
+                    )
+                    .await;
+                assert_eq!(result["isError"], true, "{tool}: {result}");
+                assert!(
+                    result.to_string().contains("Permission denied"),
+                    "{tool}: {result}"
+                );
+            }
+            let result = client
+                .request(
+                    "tools/call",
+                    json!({"name":"turboedit__add_root","arguments":{"name":"more"}}),
+                )
+                .await;
+            assert!(result.to_string().contains("disabled"), "{result}");
+            drop(client);
+            assert!(child.wait().await.unwrap().success());
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+        assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), 1);
+    }
 }

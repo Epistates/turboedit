@@ -24,13 +24,11 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 clap.workspace = true
+tempfile = "3"
 
 # OpenTelemetry for metrics
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
-
-[dev-dependencies]
-tempfile = "3"
 
 [[bin]]
 name = "turboedit"

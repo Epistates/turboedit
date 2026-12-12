@@ -14,12 +14,13 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::profiles::{self, McpCommand, ProfileCommand};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use turboedit_tools::{
-    BulkOperationOptions, ExecOptions, FileTools, FileToolsConfig, FindAndReplaceOptions,
-    GitCommitOptions, GitDiffOptions, GitResetMode, GitResetOptions, GitStashAction,
-    GitStashOptions, ListFilesOptions, McpTools, NamedRoot, PolicyConfig, ProtocolResult,
-    RootResolver,
+    AccessMode, BulkOperationOptions, ExecOptions, FileTools, FileToolsConfig,
+    FindAndReplaceOptions, GitCommitOptions, GitDiffOptions, GitResetMode, GitResetOptions,
+    GitStashAction, GitStashOptions, ListFilesOptions, McpTools, NamedRoot, PolicyConfig,
+    ProtocolResult, RootResolver,
 };
 
 /// Top-level CLI entry point.
@@ -28,14 +29,19 @@ use turboedit_tools::{
     name = "turboedit",
     version,
     about = "LLM-optimized file editing — MCP server and direct CLI",
-    long_about = "TurboEdit can be used in two ways:\n\n  \
-        turboedit serve [--transport stdio|http|websocket]\n      \
-            Run as an MCP server (default if no subcommand is given).\n\n  \
-        turboedit <tool> [args]\n      \
-            Call any TurboEdit tool directly. Try `turboedit --help`\n      \
-            to see the full list."
+    long_about = "Run TurboEdit as an MCP server with `turboedit serve` (the default), or call a tool directly with `turboedit <tool> [args]`.\n\n\
+        Save the current directory with `turboedit profile create docs` (read-only by default). \
+        Print its MCP entry with `turboedit mcp config docs`, or use `turboedit --profile docs read README.md`."
 )]
 pub struct Cli {
+    /// Use the saved directory and access mode for a project.
+    #[arg(long, global = true)]
+    pub profile: Option<String>,
+
+    /// Set file access. Only allow-all permits processes and Git, without prompts.
+    #[arg(long, global = true, value_parser = profiles::parse_access, value_name = "read-only|read-write|allow-all")]
+    pub access: Option<AccessMode>,
+
     /// Default working directory. With `--root`, this is exposed as the
     /// `workspace` root.
     #[arg(short, long, global = true, env = "TURBOEDIT_WORKING_DIR")]
@@ -94,6 +100,22 @@ pub enum OutputFormat {
 pub enum Command {
     /// Run as an MCP server (default).
     Serve(ServeArgs),
+
+    /// Create and manage named project profiles.
+    #[command(subcommand)]
+    Profile(ProfileCommand),
+    /// Generate MCP client configuration for saved projects.
+    #[command(subcommand)]
+    Mcp(McpCommand),
+    /// Preview stale snapshot databases for missing projects.
+    Cleanup {
+        /// Minimum number of inactive days.
+        #[arg(long, default_value_t = 30)]
+        older_than_days: u32,
+        /// Permanently delete the listed databases and their SQLite sidecars.
+        #[arg(long)]
+        apply: bool,
+    },
 
     // --- file ops ---
     /// Read a file and print its contents.
@@ -468,7 +490,83 @@ pub enum JsonCommand {
 // Run
 // =====================================================================
 
+// Check the merged global options. Clap can otherwise miss conflicts when
+// the two flags are on opposite sides of a subcommand.
+fn validate_options(cli: &Cli) -> Result<(), &'static str> {
+    let roots = cli.working_dir.is_some() || !cli.roots.is_empty() || cli.default_root.is_some();
+    let policy = cli.allow_runtime_roots || cli.auto_approve || cli.strict_policy;
+    if cli.profile.is_some() && (roots || policy || cli.access.is_some()) {
+        return Err(
+            "--profile fixes the project and access mode. Remove conflicting root and policy settings",
+        );
+    }
+    if cli.access.is_some() && policy {
+        return Err(
+            "--access conflicts with --auto-approve, --strict-policy and --allow-runtime-roots",
+        );
+    }
+    if matches!(
+        cli.command,
+        Some(Command::Profile(_) | Command::Mcp(_) | Command::Cleanup { .. })
+    ) && (cli.profile.is_some()
+        || roots
+        || policy
+        || (cli.access.is_some()
+            && !matches!(
+                cli.command,
+                Some(Command::Profile(ProfileCommand::Create { .. }))
+            )))
+    {
+        return Err(
+            "management commands do not accept workspace or policy settings. Only profile create accepts --access",
+        );
+    }
+    Ok(())
+}
+
 pub async fn run(cli: Cli) -> ExitCode {
+    if let Err(message) = validate_options(&cli) {
+        eprintln!("turboedit: {message}");
+        return ExitCode::from(2);
+    }
+    match &cli.command {
+        Some(Command::Cleanup {
+            older_than_days,
+            apply,
+        }) => {
+            let result = turboedit_tools::storage::cleanup(*older_than_days, *apply)
+                .map(|stores| {
+                    serde_json::json!({
+                        "dry_run": !apply,
+                        "bytes": stores.iter().map(|store| store.bytes).sum::<u64>(),
+                        "count": stores.len(),
+                        "stores": stores,
+                    })
+                })
+                .map_err(Into::into);
+            return emit(result, cli.format);
+        }
+        Some(Command::Profile(action)) => {
+            return emit(
+                profiles::manage(action, cli.access).map_err(Into::into),
+                cli.format,
+            );
+        }
+        Some(Command::Mcp(action)) => {
+            return match profiles::mcp(action) {
+                Ok(config) => {
+                    println!("{config}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("turboedit: {error:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        _ => {}
+    }
+
     let roots = match root_resolver_from_cli(&cli) {
         Ok(roots) => roots,
         Err(error) => {
@@ -559,6 +657,9 @@ fn build_tools_with_roots(roots: RootResolver, policy: PolicyConfig) -> McpTools
 }
 
 fn root_resolver_from_cli(cli: &Cli) -> std::result::Result<RootResolver, String> {
+    if let Some(name) = &cli.profile {
+        return profiles::resolve(name).map_err(|e| format!("{e:#}"));
+    }
     let mut roots = cli
         .roots
         .iter()
@@ -590,7 +691,11 @@ fn root_resolver_from_cli(cli: &Cli) -> std::result::Result<RootResolver, String
         }
     });
 
-    RootResolver::new(roots, default_root).map_err(|error| error.to_string())
+    let roots = RootResolver::new(roots, default_root).map_err(|error| error.to_string())?;
+    Ok(match cli.access {
+        Some(mode) => roots.with_access(mode),
+        None => roots,
+    })
 }
 
 fn init_cli_logger(level: &str) {
@@ -607,7 +712,9 @@ fn init_cli_logger(level: &str) {
 async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::Value> {
     use Command as C;
     match cmd {
-        C::Serve(_) => unreachable!("Serve handled above"),
+        C::Serve(_) | C::Profile(_) | C::Mcp(_) | C::Cleanup { .. } => {
+            unreachable!("handled before dispatch")
+        }
 
         // file ops
         C::Read { path } => tools.read_file(path).await,

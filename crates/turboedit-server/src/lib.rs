@@ -5,6 +5,7 @@
 pub mod catalog;
 pub mod cli;
 pub mod isolation;
+pub mod profiles;
 pub mod server_runtime;
 pub mod tools;
 

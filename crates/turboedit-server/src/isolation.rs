@@ -79,6 +79,10 @@ pub fn run(
     policy: &PolicyConfig,
     log_level: &str,
 ) -> Result<()> {
+    ensure!(
+        roots.access().is_none(),
+        "Docker isolation does not support --profile or --access"
+    );
     ensure!(args.transport == "stdio", "Docker isolation requires stdio");
     ensure!(
         roots.len() == 1 && !runtime_roots,
