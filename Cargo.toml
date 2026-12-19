@@ -68,7 +68,7 @@ imbl = "7"
 
 # JSON manipulation (serde_json already included, adding json-patch for operations)
 serde_json_path = "0.7"  # JSONPath queries
-json-patch = "5"          # RFC 6902 JSON Patch / RFC 7396 merge patch
+json-patch = "6"          # RFC 6902 JSON Patch / RFC 7396 merge patch
 
 # File system utilities
 walkdir = "3"             # Directory traversal
