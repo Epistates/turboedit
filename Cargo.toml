@@ -1,13 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/turboedit-workspace",
     "crates/turboedit-core",
     "crates/turboedit-tools",
     "crates/turboedit-server",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"  # Edition 2024 released Feb 2025 - DO NOT CHANGE
 rust-version = "1.95"
 authors = ["Nick Paterno <nick@epistates.com>"]
@@ -21,15 +22,15 @@ publish = true
 
 [workspace.dependencies]
 # Workspace crates
-turboedit-core = { version = "0.4.0", path = "crates/turboedit-core" }
-turboedit-tools = { version = "0.4.0", path = "crates/turboedit-tools" }
+turboedit-core = { version = "0.5.0", path = "crates/turboedit-core" }
+turboedit-tools = { version = "0.5.0", path = "crates/turboedit-tools" }
 
 # TurboMCP 4.x - server, transports, SIMD codec, telemetry
-turbomcp = { version = "4.0.0-beta.4", features = ["http", "websocket", "simd", "telemetry"] }
-turbomcp-telemetry = { version = "4.0.0-beta.4" }
+turbomcp = { version = "4.0.0-rc.2", features = ["http", "websocket", "simd", "telemetry"] }
+turbomcp-telemetry = { version = "4.0.0-rc.2" }
 
 # Async runtime
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.55", features = ["full"] }
 
 # Serialization
 serde = { version = "1.0.230", features = ["derive"] }
@@ -68,7 +69,7 @@ imbl = "7"
 
 # JSON manipulation (serde_json already included, adding json-patch for operations)
 serde_json_path = "0.7"  # JSONPath queries
-json-patch = "5"          # RFC 6902 JSON Patch / RFC 7396 merge patch
+json-patch = "6"          # RFC 6902 JSON Patch / RFC 7396 merge patch
 
 # File system utilities
 walkdir = "3"             # Directory traversal
@@ -113,7 +114,7 @@ tree-sitter-python = "0.25"
 tree-sitter-javascript = "0.25"
 tree-sitter-typescript = "0.23"
 tree-sitter-go = "0.25"
-tree-sitter-c-sharp = "0.24"
+tree-sitter-c-sharp = "0.25"
 tree-sitter-cpp = "0.23"
 tree-sitter-java = "0.23"
 

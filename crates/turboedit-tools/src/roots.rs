@@ -202,7 +202,7 @@ impl RootResolver {
 
     pub(crate) fn require_write(&self) -> Result<()> {
         if self.read_only() {
-            return Err(Error::Other("Permission denied: read-only access".into()));
+            return Err(Error::PermissionDenied("read-only access"));
         }
         Ok(())
     }
@@ -213,8 +213,8 @@ impl RootResolver {
 
     pub(crate) fn require_processes(&self) -> Result<()> {
         if !self.permits_processes() {
-            return Err(Error::Other(
-                "Permission denied: this access mode disables commands and Git".into(),
+            return Err(Error::PermissionDenied(
+                "this access mode disables commands and Git",
             ));
         }
         Ok(())

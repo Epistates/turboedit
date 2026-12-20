@@ -398,7 +398,7 @@ impl PolicyEngine {
                 ElicitAction::Decline => Ok(PermissionDecision::Deny("User declined".into())),
                 ElicitAction::Cancel => Ok(PermissionDecision::Deny("User cancelled".into())),
             },
-            Err(McpError::InputRequired) => Err(McpError::InputRequired),
+            Err(e) if e.is_input_required() => Err(e),
             Err(e) => Ok(PermissionDecision::Deny(format!(
                 "Permission request for `{}` failed: {}. The MCP client likely                  did not advertise the `elicitation` capability. Add `{}` to the                  policy allowlist, change the default policy, or restart with                  --auto-approve. Inspect the effective policy with health_check or get_policy.",
                 action.key(),

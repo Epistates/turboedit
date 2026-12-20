@@ -41,6 +41,7 @@ written.
 | Crate | Use it to |
 | --- | --- |
 | [turboedit-core](crates/turboedit-core/README.md) | Parse edits, preview diffs and reconcile text in memory. |
+| [turboedit-workspace](crates/turboedit-workspace/README.md) | Restore bytes in place or publish atomic workspace generations with pinned readers on macOS and Linux. |
 | [turboedit-tools](crates/turboedit-tools/README.md) | Embed filesystem operations, access controls and snapshot storage in Rust. |
 | [turboedit-server](crates/turboedit-server/README.md) | Install the CLI and connect an MCP client. |
 
@@ -52,7 +53,7 @@ written.
 - Git on `PATH` for the `git_*` tools.
 - A C compiler for the bundled SQLite build.
 
-TurboEdit uses the published `turbomcp` 4.0.0-beta.4 crates from crates.io.
+TurboEdit uses the published `turbomcp` 4.0.0-rc.2 crates from crates.io.
 A sibling TurboMCP checkout is not required.
 
 ### Build and install from source
@@ -790,4 +791,4 @@ confinement, policy enforcement, and CLI/MCP catalog consistency.
 
 ## License
 
-MIT
+[MIT](LICENSE)

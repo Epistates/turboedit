@@ -44,6 +44,10 @@ pub enum Error {
     #[error("Invalid input: {message}")]
     InvalidInput { message: String },
 
+    /// Access denied by the active workspace profile.
+    #[error("Permission denied: {0}")]
+    PermissionDenied(&'static str),
+
     /// Generic error
     #[error("{0}")]
     Other(String),

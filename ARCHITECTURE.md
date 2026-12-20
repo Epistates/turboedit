@@ -2,7 +2,7 @@
 
 ## Overview
 
-TurboEdit is a three-crate Rust workspace. The MCP transport and tool
+TurboEdit is a four-crate Rust workspace. The MCP transport and tool
 registration layer is intentionally thin; editing, storage, policy, and
 platform integrations live below it and are shared by the direct CLI.
 
@@ -26,6 +26,29 @@ platform integrations live below it and are shared by the direct CLI.
 └──────────────────────────────────────────────────────────────┘
 ```
 
+The fourth crate, [turboedit-workspace](crates/turboedit-workspace/README.md),
+is an independent library for callers with their own content store and audit
+log. It uses directory handles, BLAKE3 over raw bytes and a file journal.
+The diagram above shows the CLI and MCP dependency chain. Those tools
+continue to use the existing text snapshot and SQLite APIs.
+
+### Managed generations
+
+For readers that need a consistent tree, `GenerationStore` publishes an
+immutable generation by replacing the small `CURRENT` file. A reader locks
+a generation lease in shared mode and rechecks the pointer before returning
+a view. This closes the race with cleanup without holding the writer lock
+while a reader scans. Writers hold a separate exclusive lock. A durable
+`publishing` receipt prevents competing publications during crash recovery.
+The store uses the in-place engine only inside a private candidate tree.
+
+The `ForkBackend` extension point copies individual files. For agent jobs
+that require writable Git worktrees, the caller can provision an isolated
+worktree separately, for example through Clove. A worktree provider owns
+mounts, process lifetimes, Git state and cleanup. It can return proposed
+changes to the caller for validation against a pinned base. TurboEdit
+does not require a worktree provider or automatically switch running jobs.
+
 ## Dependency Responsibilities
 
 | Component | Library | Responsibility |
@@ -41,11 +64,11 @@ platform integrations live below it and are shared by the direct CLI.
 | Duplicate detection | `blake3` | Fast content hashing |
 | Edit hashes | `sha2` + `unicode-normalization` | SHA-256 over NFC-normalized UTF-8 |
 | Timestamps | `jiff` | RFC 3339 timestamps for workspace snapshots |
-| MCP | `turbomcp` 4.0.0-beta.4 (crates.io) | Tool schemas, dispatch, elicitation, and transports |
+| MCP | `turbomcp` 4.0.0-rc.2 (crates.io) | Tool schemas, dispatch, elicitation, and transports |
 
 There is no `similar`, `dissimilar`, or `gix-object` dependency. The core
-content hash is SHA-256, not BLAKE3; BLAKE3 is used where its speed is useful
-for duplicate detection.
+text hash uses SHA-256. Duplicate detection and workspace transactions use
+BLAKE3.
 
 ## Request And Dispatch Flow
 

@@ -155,7 +155,7 @@ impl McpServerCore for Catalog {
     fn server_info(&self) -> Implementation {
         self.handlers.server_info()
     }
-    fn register(router: MethodRouter<Self>) -> MethodRouter<Self> {
+    fn register(&self, router: MethodRouter<Self>) -> MethodRouter<Self> {
         router.with_tools()
     }
 }

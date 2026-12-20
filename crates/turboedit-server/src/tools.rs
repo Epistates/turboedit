@@ -72,6 +72,9 @@ fn protocol_to_mcp(result: ProtocolResult<serde_json::Value>) -> ToolResult {
                         | turboedit_core::Error::HashMismatch { .. } => {
                             Err(McpError::invalid_params(message))
                         }
+                        turboedit_core::Error::PermissionDenied(_) => {
+                            Err(McpError::permission_denied(message))
+                        }
                         _ => Err(McpError::internal(message)),
                     }
                 }
@@ -217,7 +220,7 @@ impl Default for TurboEditServer {
     }
 }
 
-#[turbomcp::server(name = "turboedit", version = "0.4.0")]
+#[turbomcp::server(name = "turboedit", version = "0.5.0")]
 #[allow(non_snake_case)]
 impl TurboEditServer {
     /// Read file contents

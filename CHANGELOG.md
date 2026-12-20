@@ -6,6 +6,17 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- Added the MIT license text and updated TurboMCP to 4.0.0-rc.2, Tokio to
+  1.55, json-patch to 6 and tree-sitter-c-sharp to 0.25.
+
+## [0.5.0] - 2026-12-12
+
+- Added `turboedit-workspace` for macOS and Linux. It streams bytes from a
+  caller-provided CAS, checks BLAKE3 preconditions, preserves Unix permissions
+  and recovers interrupted commits by operation ID without MCP or SQLite.
+- Added atomic generation publication, pinned read views and cleanup that
+  respects active readers. Native file cloning falls back to streaming on
+  filesystems without copy-on-write support.
 - Moved new snapshot databases to `~/.turboedit/profiles/db/` alongside
   `config/`. Existing project-local history stays in place. Use `turboedit
   cleanup` to preview stale databases for missing workspaces.
@@ -111,4 +122,5 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Unused `gix_test.rs` source file.
 
+[0.5.0]: https://github.com/epistates/turboedit/releases/tag/v0.5.0
 [0.4.0]: https://github.com/epistates/turboedit/releases/tag/v0.4.0
