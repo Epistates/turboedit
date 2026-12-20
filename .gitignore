@@ -8,6 +8,7 @@
 *~
 
 .strategy
+.stategy/
 .turboedit/
 *.json
 !Cargo.toml
