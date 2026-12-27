@@ -101,7 +101,71 @@ async fn workflow(legacy: bool) {
             .await;
         client.request("notifications/initialized", json!({})).await;
         let listed = client.request("tools/list",json!({})).await;
-        assert_eq!(listed["tools"].as_array().unwrap().len(), if legacy {65} else {19});
+        let tools = listed["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), if legacy {65} else {19});
+        for tool in tools {
+            let ann = tool["annotations"].as_object().unwrap_or_else(|| {
+                panic!("missing annotations on {}", tool["name"])
+            });
+            for key in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+                assert!(
+                    ann.get(key).and_then(Value::as_bool).is_some(),
+                    "missing boolean {key} on {}",
+                    tool["name"]
+                );
+            }
+        }
+        let find_ann = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))["annotations"]
+                .clone()
+        };
+        let exec_ann = find_ann("turboedit__exec");
+        assert_eq!(exec_ann["readOnlyHint"], false);
+        assert_eq!(exec_ann["destructiveHint"], true);
+        assert_eq!(exec_ann["openWorldHint"], true);
+        if legacy {
+            let read_ann = find_ann("turboedit__read_file");
+            assert_eq!(read_ann["readOnlyHint"], true);
+            assert_eq!(read_ann["destructiveHint"], false);
+            assert_eq!(read_ann["openWorldHint"], false);
+            let write_ann = find_ann("turboedit__write_file");
+            assert_eq!(write_ann["readOnlyHint"], false);
+            assert_eq!(write_ann["destructiveHint"], true);
+            assert_eq!(write_ann["idempotentHint"], true);
+            assert_eq!(write_ann["openWorldHint"], false);
+            let mkdir_ann = find_ann("turboedit__create_directory");
+            assert_eq!(mkdir_ann["readOnlyHint"], false);
+            assert_eq!(mkdir_ann["destructiveHint"], false);
+            assert_eq!(mkdir_ann["idempotentHint"], true);
+        } else {
+            for name in [
+                "turboedit__read",
+                "turboedit__find",
+                "turboedit__diff",
+                "turboedit__git_read",
+                "turboedit__workspace",
+                "turboedit__system",
+            ] {
+                let ann = find_ann(name);
+                assert_eq!(ann["readOnlyHint"], true, "{name}");
+                assert_eq!(ann["destructiveHint"], false, "{name}");
+                assert_eq!(ann["openWorldHint"], false, "{name}");
+            }
+            for name in [
+                "turboedit__write",
+                "turboedit__edit",
+                "turboedit__bulk",
+                "turboedit__git_write",
+            ] {
+                let ann = find_ann(name);
+                assert_eq!(ann["readOnlyHint"], false, "{name}");
+                assert_eq!(ann["destructiveHint"], true, "{name}");
+                assert_eq!(ann["openWorldHint"], false, "{name}");
+            }
+        }
         if !legacy {
             let path = "test.json";
             client.call("write",json!({"command":"file","path":path,"content":"{}"})).await;
@@ -416,5 +480,71 @@ async fn read_only_profile_rejects_mutations_over_stdio() {
         .unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
         assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn json_log_format_writes_valid_json_to_stderr_and_keeps_stdout_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turboedit"))
+        .env("TURBOEDIT_CONFIG_DIR", state.path())
+        .env_remove("TURBOEDIT_DEFAULT_ROOT")
+        .env_remove("RUST_LOG")
+        .arg("--working-dir")
+        .arg(dir.path())
+        .args(["--log-level", "info", "--log-format", "json", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut client = Client {
+        stdin: child.stdin.take().unwrap(),
+        replies: BufReader::new(child.stdout.take().unwrap()).lines(),
+        id: 0,
+    };
+    let stderr = child.stderr.take().unwrap();
+    let stderr_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut collected = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            collected.push(line);
+        }
+        collected
+    });
+    tokio::time::timeout(Duration::from_secs(15), async move {
+        client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "json-logs", "version": "1"}
+                }),
+            )
+            .await;
+        client.request("notifications/initialized", json!({})).await;
+        let listed = client.request("tools/list", json!({})).await;
+        assert_eq!(listed["tools"].as_array().unwrap().len(), 19);
+        drop(client);
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .expect("json log stdio run timed out");
+
+    let stderr_lines = stderr_task.await.unwrap();
+    let non_empty: Vec<_> = stderr_lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(!non_empty.is_empty(), "expected JSON log lines on stderr");
+    for line in non_empty {
+        let parsed: Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("stderr line is not valid JSON: {e}: {line}"));
+        assert!(parsed.get("level").is_some(), "missing level in {line}");
+        assert!(parsed.get("fields").is_some(), "missing fields in {line}");
     }
 }

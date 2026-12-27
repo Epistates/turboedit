@@ -6,7 +6,7 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 use crate::TurboEditServer;
-use crate::cli::ServeArgs;
+use crate::cli::{LogFormat, ServeArgs};
 use turboedit_tools::{PolicyConfig, RootResolver};
 use turbomcp::prelude::{IntoServerBuilder, stdio};
 
@@ -20,23 +20,30 @@ pub async fn run(
     args: ServeArgs,
     legacy_tools: bool,
     log_level: &str,
+    log_format: LogFormat,
 ) -> anyhow::Result<()> {
     #[cfg(feature = "otlp")]
     let _otlp_guard = {
         let config = turbomcp_telemetry::OtlpConfig::new("turboedit");
         let guard = turbomcp_telemetry::init_otlp_providers(config)
             .map_err(|e| anyhow::anyhow!("OTLP init: {e}"))?;
-        tracing_subscriber::registry()
+        let subscriber = tracing_subscriber::registry()
             .with(env_filter(log_level))
-            .with(fmt::layer().with_writer(std::io::stderr))
-            .with(guard.tracing_layer())
-            .try_init()
-            .map_err(|e| anyhow::anyhow!("tracing init: {e}"))?;
+            .with(guard.tracing_layer());
+        match log_format {
+            LogFormat::Text => subscriber
+                .with(fmt::layer().with_writer(std::io::stderr))
+                .try_init(),
+            LogFormat::Json => subscriber
+                .with(fmt::layer().json().with_writer(std::io::stderr))
+                .try_init(),
+        }
+        .map_err(|e| anyhow::anyhow!("tracing init: {e}"))?;
         guard
     };
 
     #[cfg(not(feature = "otlp"))]
-    init_tracing(log_level);
+    init_tracing(log_level, log_format);
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -83,6 +90,13 @@ pub async fn run(
             use turbomcp::http::{Http, HttpConfig};
 
             let addr = parse_addr(&args.bind, args.port)?;
+            if !addr.ip().is_loopback() {
+                tracing::warn!(
+                    %addr,
+                    transport = "http",
+                    "binding HTTP transport to a non-loopback address without built-in TLS or authentication; place it behind an authenticated TLS reverse proxy"
+                );
+            }
             tracing::info!(%addr, "serving MCP over HTTP");
             server
                 .into_server()
@@ -95,6 +109,13 @@ pub async fn run(
             use turbomcp::http::{Http, HttpConfig, WebSocketConfig};
 
             let addr = parse_addr(&args.bind, args.port)?;
+            if !addr.ip().is_loopback() {
+                tracing::warn!(
+                    %addr,
+                    transport = "websocket",
+                    "binding WebSocket transport to a non-loopback address without built-in TLS or authentication; place it behind an authenticated TLS reverse proxy"
+                );
+            }
             tracing::info!(%addr, path = "/ws", "serving MCP over WebSocket");
             let config = HttpConfig::new().with_websocket(WebSocketConfig::new("/ws"));
             server
@@ -141,11 +162,20 @@ fn parse_addr(bind: &str, port: u16) -> anyhow::Result<std::net::SocketAddr> {
 }
 
 #[cfg(not(feature = "otlp"))]
-fn init_tracing(log_level: &str) {
-    let _ = tracing_subscriber::registry()
-        .with(env_filter(log_level))
-        .with(fmt::layer().with_writer(std::io::stderr))
-        .try_init();
+fn init_tracing(log_level: &str, log_format: LogFormat) {
+    let registry = tracing_subscriber::registry().with(env_filter(log_level));
+    match log_format {
+        LogFormat::Text => {
+            let _ = registry
+                .with(fmt::layer().with_writer(std::io::stderr))
+                .try_init();
+        }
+        LogFormat::Json => {
+            let _ = registry
+                .with(fmt::layer().json().with_writer(std::io::stderr))
+                .try_init();
+        }
+    }
 }
 
 fn env_filter(log_level: &str) -> EnvFilter {
