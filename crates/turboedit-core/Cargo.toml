@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description.workspace = true
+description = "Byte-accurate, ambiguity-aware SEARCH/REPLACE editing engine for LLM workflows"
 readme = "README.md"
 publish.workspace = true
 
@@ -30,3 +30,6 @@ diffy.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+
+[lints]
+workspace = true

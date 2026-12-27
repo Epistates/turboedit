@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description.workspace = true
+description = "Auditable, root-confined file editing MCP server and CLI with SEARCH/REPLACE blocks"
 readme = "README.md"
 publish.workspace = true
 
@@ -24,7 +24,7 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 clap.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 
 # OpenTelemetry for metrics
 opentelemetry.workspace = true
@@ -40,3 +40,6 @@ http = ["turbomcp/http"]
 websocket = ["turbomcp/websocket"]
 otlp = ["dep:turbomcp-telemetry", "turbomcp-telemetry/otlp"]
 full = ["http", "websocket", "otlp"]
+
+[lints]
+workspace = true

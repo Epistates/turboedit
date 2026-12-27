@@ -10,13 +10,12 @@ members = [
 [workspace.package]
 version = "0.5.0"
 edition = "2024"  # Edition 2024 released Feb 2025 - DO NOT CHANGE
-rust-version = "1.95"
+rust-version = "1.101"
 authors = ["Nick Paterno <nick@epistates.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/epistates/turboedit"
 keywords = ["mcp", "editing", "llm", "search-replace", "file"]
 categories = ["command-line-utilities", "text-processing", "development-tools"]
-description = "LLM-optimized file editing MCP server with intelligent SEARCH/REPLACE blocks"
 publish = true
 
 [workspace.dependencies]
@@ -25,8 +24,8 @@ turboedit-core = { version = "0.5.0", path = "crates/turboedit-core" }
 turboedit-tools = { version = "0.5.0", path = "crates/turboedit-tools" }
 
 # TurboMCP 4.x - server, transports, SIMD codec, telemetry
-turbomcp = { version = "4.0.0-rc.2", features = ["http", "websocket", "simd", "telemetry"] }
-turbomcp-telemetry = { version = "4.0.0-rc.2" }
+turbomcp = { version = "4.0.0", features = ["http", "websocket", "simd", "telemetry"] }
+turbomcp-telemetry = { version = "4.0.0" }
 
 # Async runtime
 tokio = { version = "1.55", features = ["full"] }
@@ -71,6 +70,8 @@ serde_json_path = "0.7"  # JSONPath queries
 json-patch = "6"          # RFC 6902 JSON Patch / RFC 7396 merge patch
 
 # File system utilities
+rustix = { version = "1", features = ["fs"] }
+tempfile = "3"
 walkdir = "3"             # Directory traversal
 globset = "0.4"           # Glob pattern matching
 ignore = "0.4"            # .gitignore respect
@@ -116,6 +117,9 @@ tree-sitter-go = "0.25"
 tree-sitter-c-sharp = "0.25"
 tree-sitter-cpp = "0.23"
 tree-sitter-java = "0.23"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
 [profile.release]
 opt-level = 3
