@@ -229,3 +229,25 @@ fn lock_that_stays_held_fails_with_would_block() -> io::Result<()> {
     assert_eq!(w.status("op")?, Status::Prepared);
     Ok(())
 }
+
+#[test]
+fn abandon_rejects_committing_operation() -> io::Result<()> {
+    let (_tmp, root, w) = fixture()?;
+    HOOK.set(Some(Box::new(|src, _| {
+        if src == "new-1" {
+            return Err(rustix::io::Errno::NOSPC.into());
+        }
+        Ok(())
+    })));
+    let failed = w.commit("op");
+    HOOK.set(None);
+    assert_eq!(failed.unwrap_err().kind(), ErrorKind::StorageFull);
+    assert_eq!(w.status("op")?, Status::Committing);
+    assert!(w.abandon("op").is_err());
+    assert_eq!(w.status("op")?, Status::Committing);
+    // Operation remains recoverable after rejected abandon.
+    let report = w.recover("op")?;
+    assert_eq!(report.status, Status::Committed);
+    assert_eq!(fs::read(root.join("second"))?, b"new");
+    Ok(())
+}

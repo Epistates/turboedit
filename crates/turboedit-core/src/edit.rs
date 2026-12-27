@@ -22,6 +22,7 @@ use imbl::Vector;
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
 
@@ -50,6 +51,46 @@ pub enum MatchStrategy {
     WhitespaceNormalized,
     /// Fuzzy match with Levenshtein distance
     Fuzzy { distance: usize, similarity: f64 },
+}
+
+impl MatchStrategy {
+    /// Returns `true` if the match was found via exact matching.
+    pub fn is_exact(&self) -> bool {
+        matches!(self, Self::Exact)
+    }
+}
+
+/// Summary statistics for a unified diff between two texts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffStats {
+    /// Number of added lines (excluding diff headers).
+    pub lines_added: usize,
+    /// Number of removed lines (excluding diff headers).
+    pub lines_removed: usize,
+    /// Number of diff hunks.
+    pub hunks: usize,
+}
+
+/// Compute line-addition, line-removal, and hunk counts from `old` to `new`.
+pub fn diff_stats(old: &str, new: &str) -> DiffStats {
+    let patch = diffy::create_patch(old, new);
+    let mut lines_added = 0;
+    let mut lines_removed = 0;
+    let hunks = patch.hunks().len();
+    for hunk in patch.hunks() {
+        for line in hunk.lines() {
+            match line {
+                diffy::Line::Insert(_) => lines_added += 1,
+                diffy::Line::Delete(_) => lines_removed += 1,
+                diffy::Line::Context(_) => {}
+            }
+        }
+    }
+    DiffStats {
+        lines_added,
+        lines_removed,
+        hunks,
+    }
 }
 
 /// Result of a search operation
@@ -148,6 +189,20 @@ impl Default for EditConfig {
     }
 }
 
+impl EditConfig {
+    /// Configuration that permits only unique exact matches (all fallbacks disabled).
+    pub fn exact_only() -> Self {
+        Self {
+            allow_ambiguous: false,
+            enable_fuzzy_matching: false,
+            max_levenshtein_distance: 0,
+            min_similarity_ratio: 1.0,
+            normalize_indentation: false,
+            normalize_whitespace: false,
+        }
+    }
+}
+
 /// Modern edit engine using best-in-class libraries
 #[derive(Clone)]
 pub struct EditEngine {
@@ -218,16 +273,198 @@ fn char_prefix(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-fn match_line_endings(text: &str, reference: &str) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineEndingStyle {
+    Crlf,
+    Lf,
+    Unchanged,
+}
+
+fn dominant_line_ending(reference: &str) -> LineEndingStyle {
     let crlf = reference.matches("\r\n").count();
     let lf = reference.matches('\n').count().saturating_sub(crlf);
 
     if crlf > lf {
-        text.replace("\r\n", "\n").replace('\n', "\r\n")
+        LineEndingStyle::Crlf
     } else if lf > 0 {
-        text.replace("\r\n", "\n")
+        LineEndingStyle::Lf
     } else {
-        text.to_string()
+        LineEndingStyle::Unchanged
+    }
+}
+
+fn apply_line_ending(text: &str, style: LineEndingStyle) -> String {
+    match style {
+        LineEndingStyle::Crlf => text.replace("\r\n", "\n").replace('\n', "\r\n"),
+        LineEndingStyle::Lf => text.replace("\r\n", "\n"),
+        LineEndingStyle::Unchanged => text.to_string(),
+    }
+}
+
+fn leading_whitespace(line: &str) -> &str {
+    let end = line
+        .char_indices()
+        .find(|(_, ch)| !ch.is_whitespace())
+        .map(|(idx, _)| idx)
+        .unwrap_or(line.len());
+    &line[..end]
+}
+
+fn first_non_empty_indent(text: &str) -> &str {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .map(leading_whitespace)
+        .unwrap_or("")
+}
+
+fn split_line_and_ending(segment: &str) -> (&str, &str) {
+    if let Some(body) = segment.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = segment.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (segment, "")
+    }
+}
+
+fn common_leading_prefix<'a>(text: &str, candidate: &'a str) -> &'a str {
+    let mut common_len = candidate.len();
+    let mut saw_line = false;
+
+    for segment in text.split_inclusive('\n') {
+        let (body, _) = split_line_and_ending(segment);
+        if body.trim().is_empty() {
+            continue;
+        }
+        saw_line = true;
+        let ws = leading_whitespace(body);
+        let shared = candidate
+            .bytes()
+            .zip(ws.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        // Ensure we stay on a UTF-8 char boundary.
+        let mut boundary = shared.min(common_len);
+        while !candidate.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        common_len = boundary;
+        if common_len == 0 {
+            break;
+        }
+    }
+
+    if saw_line {
+        &candidate[..common_len]
+    } else {
+        ""
+    }
+}
+
+/// Adjust every non-empty line in `replace` by the indentation delta between
+/// the first non-empty line of `matched` and `search`, preserving relative
+/// indentation and leaving zero-delta matches untouched.
+fn reindent_replacement(replace: &str, matched: &str, search: &str) -> String {
+    let matched_indent = first_non_empty_indent(matched);
+    let search_indent = first_non_empty_indent(search);
+
+    if matched_indent == search_indent {
+        return replace.to_string();
+    }
+
+    let (strip_prefix, add_prefix) = if let Some(extra) = matched_indent.strip_prefix(search_indent)
+    {
+        ("", extra)
+    } else if let Some(remove) = search_indent.strip_prefix(matched_indent) {
+        (common_leading_prefix(replace, remove), "")
+    } else {
+        (
+            common_leading_prefix(replace, search_indent),
+            matched_indent,
+        )
+    };
+
+    let mut out = String::with_capacity(replace.len() + add_prefix.len() * 4);
+    for segment in replace.split_inclusive('\n') {
+        let (body, ending) = split_line_and_ending(segment);
+        if body.trim().is_empty() {
+            out.push_str(body);
+        } else {
+            let trimmed = body.strip_prefix(strip_prefix).unwrap_or(body);
+            out.push_str(add_prefix);
+            out.push_str(trimmed);
+        }
+        out.push_str(ending);
+    }
+    out
+}
+
+/// Precomputed character frequency histogram for exact Levenshtein lower-bound
+/// pruning: `levenshtein(a, b) >= ceil(sum_c |f_a(c) - f_b(c)| / 2)`.
+struct CharHistogram {
+    ascii: [i32; 128],
+    non_ascii: HashMap<char, i32>,
+    is_ascii: bool,
+}
+
+impl CharHistogram {
+    fn from_str(text: &str) -> Self {
+        let mut ascii = [0i32; 128];
+        let mut non_ascii = HashMap::new();
+        let mut is_ascii = true;
+
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                ascii[ch as usize] += 1;
+            } else {
+                is_ascii = false;
+                *non_ascii.entry(ch).or_insert(0) += 1;
+            }
+        }
+
+        Self {
+            ascii,
+            non_ascii,
+            is_ascii,
+        }
+    }
+
+    /// Lower bound on Levenshtein distance between the indexed string and the
+    /// `\n`-joined lines in `lines`.
+    fn levenshtein_lower_bound(&self, lines: &[&str]) -> usize {
+        let newline_count = lines.len().saturating_sub(1);
+        let window_is_ascii = self.is_ascii && lines.iter().all(|line| line.is_ascii());
+
+        if window_is_ascii {
+            let mut diff = self.ascii;
+            diff[b'\n' as usize] -= newline_count as i32;
+            for line in lines {
+                for &byte in line.as_bytes() {
+                    diff[byte as usize] -= 1;
+                }
+            }
+            let total: usize = diff.iter().map(|d| d.unsigned_abs() as usize).sum();
+            return total.div_ceil(2);
+        }
+
+        let mut ascii_diff = self.ascii;
+        let mut non_ascii_diff = self.non_ascii.clone();
+        ascii_diff[b'\n' as usize] -= newline_count as i32;
+        for line in lines {
+            for ch in line.chars() {
+                if ch.is_ascii() {
+                    ascii_diff[ch as usize] -= 1;
+                } else {
+                    *non_ascii_diff.entry(ch).or_insert(0) -= 1;
+                }
+            }
+        }
+        let ascii_total: usize = ascii_diff.iter().map(|d| d.unsigned_abs() as usize).sum();
+        let non_ascii_total: usize = non_ascii_diff
+            .values()
+            .map(|d| d.unsigned_abs() as usize)
+            .sum();
+        (ascii_total + non_ascii_total).div_ceil(2)
     }
 }
 
@@ -543,26 +780,45 @@ impl EditEngine {
         }
 
         let search_char_len = search.chars().count();
+        let search_histogram = CharHistogram::from_str(search);
+        let newline_count = search_line_count - 1;
 
         let mut best_match: Option<SearchResult> = None;
         let mut tied_matches: Vec<SearchResult> = Vec::new();
 
         for index in 0..=content_lines.len() - search_line_count {
-            let (comparison, matched, position) =
-                line_window(content, &spans, index, search_line_count);
+            let window_lines = &content_lines[index..index + search_line_count];
+            let comparison_char_len: usize = window_lines
+                .iter()
+                .map(|line| {
+                    if line.is_ascii() {
+                        line.len()
+                    } else {
+                        line.chars().count()
+                    }
+                })
+                .sum::<usize>()
+                + newline_count;
 
-            let len_diff =
-                (comparison.chars().count() as isize - search_char_len as isize).unsigned_abs();
+            let len_diff = (comparison_char_len as isize - search_char_len as isize).unsigned_abs();
             if len_diff > self.config.max_levenshtein_distance {
                 continue;
             }
+
+            let lower_bound = search_histogram.levenshtein_lower_bound(window_lines);
+            if lower_bound > self.config.max_levenshtein_distance {
+                continue;
+            }
+
+            let (comparison, matched, position) =
+                line_window(content, &spans, index, search_line_count);
 
             let distance = levenshtein(&comparison, search);
             if distance > self.config.max_levenshtein_distance {
                 continue;
             }
 
-            let max_len = comparison.chars().count().max(search_char_len);
+            let max_len = comparison_char_len.max(search_char_len);
             let similarity = if max_len > 0 {
                 1.0 - (distance as f64 / max_len as f64)
             } else {
@@ -623,10 +879,17 @@ impl EditEngine {
         let mut rope = Rope::from_str(content);
         let mut warnings = Vec::new();
         let mut strategies = Vec::new();
+        let line_ending = dominant_line_ending(content);
 
         for (idx, block) in blocks.iter().enumerate() {
             // Convert rope to string for searching
             let current_content = rope.to_string();
+
+            if block.search.is_empty() && !current_content.is_empty() {
+                return Err(Error::InvalidInput {
+                    message: "SEARCH block cannot be empty for a non-empty file; provide context lines to match".into(),
+                });
+            }
 
             // Find match using fallback strategies
             let search_result = self
@@ -664,6 +927,13 @@ impl EditEngine {
                 }
             }
 
+            let adjusted_replacement =
+                if matches!(search_result.strategy, MatchStrategy::IndentationNormalized) {
+                    reindent_replacement(&block.replace, &search_result.matched_text, &block.search)
+                } else {
+                    block.replace.clone()
+                };
+
             strategies.push(search_result.strategy);
 
             let match_end = search_result.position + search_result.matched_text.len();
@@ -682,7 +952,7 @@ impl EditEngine {
             rope.remove(char_pos..char_end);
 
             // Insert new content, preserving the file's dominant line ending.
-            let replacement = match_line_endings(&block.replace, &current_content);
+            let replacement = apply_line_ending(&adjusted_replacement, line_ending);
             rope.insert(char_pos, &replacement);
         }
 
@@ -758,13 +1028,14 @@ impl EditEngine {
             });
         }
 
-        let crlf = content.matches("\r\n").count();
-        let lf = content.matches('\n').count().saturating_sub(crlf);
-        let eol = if crlf > lf { "\r\n" } else { "\n" };
+        let eol = match dominant_line_ending(content) {
+            LineEndingStyle::Crlf => "\r\n",
+            LineEndingStyle::Lf | LineEndingStyle::Unchanged => "\n",
+        };
         let normalized = if eol == "\r\n" {
-            insertion.replace("\r\n", "\n").replace('\n', "\r\n")
+            apply_line_ending(insertion, LineEndingStyle::Crlf)
         } else {
-            insertion.replace("\r\n", "\n")
+            apply_line_ending(insertion, LineEndingStyle::Lf)
         };
 
         let mut result = String::with_capacity(content.len() + normalized.len() + eol.len());
@@ -821,51 +1092,6 @@ impl EditEngine {
             base_hash,
             new_hash,
         })
-    }
-
-    /// Extract conflict regions from merged content
-    #[allow(dead_code)]
-    fn extract_conflict_regions(&self, content: &str) -> (usize, Vec<ConflictRegion>) {
-        let mut regions = Vec::new();
-        let mut in_conflict = false;
-        let mut conflict_start = 0;
-        let mut ours_content = String::new();
-        let mut theirs_content = String::new();
-        let mut in_ours = false;
-
-        for (line_num, line) in content.lines().enumerate() {
-            if line.starts_with("<<<<<<<") {
-                in_conflict = true;
-                in_ours = true;
-                conflict_start = line_num;
-                ours_content.clear();
-                theirs_content.clear();
-            } else if line.starts_with("=======") && in_conflict {
-                in_ours = false;
-            } else if line.starts_with(">>>>>>>") && in_conflict {
-                regions.push(ConflictRegion {
-                    start_line: conflict_start,
-                    end_line: line_num,
-                    ours: ours_content.trim().to_string(),
-                    theirs: theirs_content.trim().to_string(),
-                });
-                in_conflict = false;
-            } else if in_conflict {
-                if in_ours {
-                    if !ours_content.is_empty() {
-                        ours_content.push('\n');
-                    }
-                    ours_content.push_str(line);
-                } else {
-                    if !theirs_content.is_empty() {
-                        theirs_content.push('\n');
-                    }
-                    theirs_content.push_str(line);
-                }
-            }
-        }
-
-        (regions.len(), regions)
     }
 
     /// Apply a unified diff patch using diffy
@@ -1472,5 +1698,237 @@ new content
             engine.apply_blocks(content, &[block]),
             Err(Error::AmbiguousMatch { count: 2, .. })
         ));
+    }
+
+    #[test]
+    fn test_indentation_reindent_increase_python_block() {
+        let engine = EditEngine::new();
+        let content = "\
+class Runner:
+    def run(self):
+        if ready:
+            start()
+
+            finish()
+";
+        let block = SearchReplaceBlock {
+            search: "    if ready:\n        start()\n\n        finish()".to_string(),
+            replace: "    if ready:\n        prepare()\n\n        finish()".to_string(),
+        };
+
+        let (result, _, strategies) = engine.apply_blocks(content, &[block]).unwrap();
+        assert_eq!(strategies, vec![MatchStrategy::IndentationNormalized]);
+        assert_eq!(
+            result,
+            "\
+class Runner:
+    def run(self):
+        if ready:
+            prepare()
+
+            finish()
+"
+        );
+    }
+
+    #[test]
+    fn test_indentation_reindent_decrease_rust_block() {
+        let engine = EditEngine::new();
+        let content = "fn main() {\n  if cond {\n    alpha();\n  }\n}\n";
+        let block = SearchReplaceBlock {
+            search: "    if cond {\n      alpha();\n    }".to_string(),
+            replace: "    if cond {\n      beta();\n      gamma();\n    }".to_string(),
+        };
+
+        let (result, _, strategies) = engine.apply_blocks(content, &[block]).unwrap();
+        assert_eq!(strategies, vec![MatchStrategy::IndentationNormalized]);
+        assert_eq!(
+            result,
+            "fn main() {\n  if cond {\n    beta();\n    gamma();\n  }\n}\n"
+        );
+    }
+
+    #[test]
+    fn test_indentation_reindent_preserves_tabs_and_blank_lines() {
+        let engine = EditEngine::new();
+        let content = "func main() {\n\t\tif ok {\n\t\t\twork()\n\n\t\t\tdone()\n\t\t}\n}\n";
+        let block = SearchReplaceBlock {
+            search: "\tif ok {\n\t\twork()\n\n\t\tdone()\n\t}".to_string(),
+            replace: "\tif ok {\n\t\tstep()\n\n\t\tdone()\n\t}".to_string(),
+        };
+
+        let (result, _, strategies) = engine.apply_blocks(content, &[block]).unwrap();
+        assert_eq!(strategies, vec![MatchStrategy::IndentationNormalized]);
+        assert_eq!(
+            result,
+            "func main() {\n\t\tif ok {\n\t\t\tstep()\n\n\t\t\tdone()\n\t\t}\n}\n"
+        );
+    }
+
+    #[test]
+    fn test_reindent_replacement_preserves_zero_delta_and_relative_indent() {
+        // Zero-delta match must be left untouched.
+        let untouched = reindent_replacement(
+            "    alpha()\r\n        beta()",
+            "    old()\r\n        other()",
+            "    old()\n        other()",
+        );
+        assert_eq!(untouched, "    alpha()\r\n        beta()");
+
+        // When replace has a line with less leading whitespace than the delta,
+        // strip only the common leading whitespace matching the delta.
+        let decreased = reindent_replacement(
+            "  first()\n      second()",
+            "  old()\n      other()",
+            "      old()\n          other()",
+        );
+        assert_eq!(decreased, "first()\n    second()");
+
+        // When replace has a top-level line with no leading whitespace,
+        // relative indentation is still preserved.
+        let zero_common = reindent_replacement("first()\n    second()", "  old()", "    old()");
+        assert_eq!(zero_common, "first()\n    second()");
+
+        // Mixed tabs/spaces replacement swaps prefix while keeping relative indent.
+        let mixed = reindent_replacement(
+            "    alpha()\n        beta()",
+            "\told()\n\t    other()",
+            "    old()\n        other()",
+        );
+        assert_eq!(mixed, "\talpha()\n\t    beta()");
+    }
+
+    #[test]
+    fn test_empty_search_guard() {
+        let engine = EditEngine::new();
+        let block = SearchReplaceBlock {
+            search: String::new(),
+            replace: "hello".to_string(),
+        };
+
+        let (empty_result, _, strategies) = engine
+            .apply_blocks("", std::slice::from_ref(&block))
+            .unwrap();
+        assert_eq!(empty_result, "hello");
+        assert!(strategies[0].is_exact());
+
+        let err = engine
+            .apply_blocks("existing content", &[block])
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert_eq!(err.code(), "INVALID_INPUT");
+        assert!(err.is_client_error());
+    }
+
+    #[test]
+    fn test_exact_only_config_and_match_strategy_is_exact() {
+        let engine = EditEngine::with_config(EditConfig::exact_only());
+        assert!(MatchStrategy::Exact.is_exact());
+        assert!(!MatchStrategy::IndentationNormalized.is_exact());
+        assert!(!MatchStrategy::WhitespaceNormalized.is_exact());
+        assert!(
+            !MatchStrategy::Fuzzy {
+                distance: 1,
+                similarity: 0.9,
+            }
+            .is_exact()
+        );
+
+        let indent_block = SearchReplaceBlock {
+            search: "return 42;".to_string(),
+            replace: "return 99;".to_string(),
+        };
+        let (res, _, strategies) = engine
+            .apply_blocks("    return 42;\n", &[indent_block])
+            .unwrap();
+        assert_eq!(res, "    return 99;\n");
+        assert!(strategies[0].is_exact());
+
+        let fuzzy_block = SearchReplaceBlock {
+            search: "function foo() {\n    return 43;\n}".to_string(),
+            replace: "replaced".to_string(),
+        };
+        assert!(matches!(
+            engine.apply_blocks("function foo() {\n    return 42;\n}", &[fuzzy_block]),
+            Err(Error::SearchNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn test_fuzzy_lower_bound_matches_large_and_unicode_content() {
+        let engine = EditEngine::new();
+        let mut lines: Vec<String> = (0..3000)
+            .map(|i| format!("let value_{i:04} = compute_metric({i});"))
+            .collect();
+        lines[2450] = "let target_item = calculate_result(42);".to_string();
+        let content = lines.join("\n");
+
+        let search = "let target_item = calculatx_result(42);";
+        let result = engine.find_match_with_fallback(&content, search).unwrap();
+        assert!(matches!(
+            result.strategy,
+            MatchStrategy::Fuzzy { distance: 1, .. }
+        ));
+        assert_eq!(
+            result.matched_text,
+            "let target_item = calculate_result(42);"
+        );
+
+        let uni_content = "alpha\nこんにちは世界\nomega";
+        let uni_result = engine
+            .find_match_with_fallback(uni_content, "こんにちは世外")
+            .unwrap();
+        assert!(matches!(
+            uni_result.strategy,
+            MatchStrategy::Fuzzy { distance: 1, .. }
+        ));
+        assert_eq!(uni_result.matched_text, "こんにちは世界");
+    }
+
+    #[test]
+    fn test_char_histogram_lower_bound_is_sound() {
+        let cases = [
+            ("", ""),
+            ("abc", "def"),
+            ("ab", "abc"),
+            ("abc", "acb"),
+            ("hello world", "xello world"),
+            ("a\nb\nc", "a\nx\nc"),
+            ("こんにちは", "こんちには"),
+        ];
+        for (a, b) in cases {
+            let hist = CharHistogram::from_str(a);
+            let lines: Vec<&str> = if b.is_empty() {
+                vec![]
+            } else {
+                b.split('\n').collect()
+            };
+            let lb = hist.levenshtein_lower_bound(&lines);
+            let exact = strsim::levenshtein(a, b);
+            assert!(
+                lb <= exact,
+                "lower bound {lb} exceeded exact distance {exact} for ({a:?}, {b:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_diff_stats() {
+        assert_eq!(
+            diff_stats("a\nb\nc\n", "a\nb\nc\n"),
+            DiffStats {
+                lines_added: 0,
+                lines_removed: 0,
+                hunks: 0,
+            }
+        );
+        assert_eq!(
+            diff_stats("a\nb\nc\n", "a\nB\nc\nd\n"),
+            DiffStats {
+                lines_added: 2,
+                lines_removed: 1,
+                hunks: 1,
+            }
+        );
     }
 }

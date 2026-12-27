@@ -179,3 +179,43 @@ fn corrupt_fork_and_linked_input_cannot_publish() -> io::Result<()> {
     assert_eq!(view.path(), store.read()?.path());
     Ok(())
 }
+
+#[test]
+fn current_generation_and_debug_impls() -> io::Result<()> {
+    let (_tmp, store) = fixture()?;
+    let info_before = store.current_generation()?;
+    let expected_seed_gen = blake3::hash(b"seed").to_hex().to_string();
+    assert_eq!(info_before.generation, expected_seed_gen);
+
+    let view = store.read()?;
+    let store_dbg = format!("{store:?}");
+    let view_dbg = format!("{view:?}");
+    assert!(store_dbg.contains("GenerationStore") && store_dbg.contains(".."));
+    assert!(view_dbg.contains("ReadView") && view_dbg.contains(".."));
+    assert!(view_dbg.contains(&info_before.generation));
+
+    // Read-only current_generation succeeds even while another thread holds the writer lock.
+    let lock_file = fs::File::open(view.path().parent().unwrap().parent().unwrap().join("lock"))?;
+    lock_file.try_lock().map_err(io::Error::from)?;
+    assert_eq!(store.current_generation()?, info_before);
+    drop(lock_file);
+
+    store.prepare(
+        &view,
+        "next-op",
+        [write("added", None, b"hello")],
+        |_| Ok(&b"hello"[..]),
+        &StreamCopy,
+    )?;
+    // Uncommitted prepare must not advance current_generation.
+    assert_eq!(store.current_generation()?, info_before);
+
+    store.commit("next-op")?;
+    let info_after = store.current_generation()?;
+    assert_eq!(
+        info_after.generation,
+        blake3::hash(b"next-op").to_hex().to_string()
+    );
+    assert_ne!(info_after.digest, info_before.digest);
+    Ok(())
+}

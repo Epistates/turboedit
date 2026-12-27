@@ -200,3 +200,68 @@ fn missing_parents_are_only_created_at_commit() -> io::Result<()> {
     assert_eq!(fs::read(f.root.join("a/b/d"))?, DATA);
     Ok(())
 }
+
+#[test]
+fn abandon_discards_unprepared_and_prepared_and_reserves_id() -> io::Result<()> {
+    let f = Fixture::new();
+    let w = f.open();
+
+    // Abandoning an operation that was never created fails.
+    assert!(w.abandon("missing").is_err());
+
+    // Prepared operation: abandon discards draft/prepared/new-* and keeps ID reserved.
+    w.prepare("prep", [write("a", Expected::Absent)], |_| Ok(DATA))?;
+    assert_eq!(w.status("prep")?, Status::Prepared);
+    let op_dir = f.journal.join(blake3::hash(b"prep").to_hex().as_str());
+    assert!(op_dir.join("prepared").exists());
+    assert!(op_dir.join("new-0").exists());
+
+    w.abandon("prep")?;
+    assert_eq!(w.status("prep")?, Status::Unprepared);
+    assert!(!op_dir.join("prepared").exists());
+    assert!(!op_dir.join("draft").exists());
+    assert!(!op_dir.join("new-0").exists());
+    assert!(w.commit("prep").is_err());
+    assert!(
+        w.prepare("prep", [write("b", Expected::Absent)], |_| Ok(DATA))
+            .is_err()
+    );
+
+    // Unprepared operation directory (e.g. failed prepare leaving draft/new-*):
+    // abandon cleans up those artifacts while keeping the ID reserved.
+    assert!(
+        w.prepare("failed", [write("x", Expected::Absent)], |_| Ok(
+            &b"wrong"[..]
+        ))
+        .is_err()
+    );
+    let failed_dir = f.journal.join(blake3::hash(b"failed").to_hex().as_str());
+    fs::write(failed_dir.join("draft"), b"partial")?;
+    fs::write(failed_dir.join("new-0"), b"partial")?;
+    w.abandon("failed")?;
+    assert_eq!(w.status("failed")?, Status::Unprepared);
+    assert!(!failed_dir.join("draft").exists());
+    assert!(!failed_dir.join("new-0").exists());
+    assert!(
+        w.prepare("failed", [write("x", Expected::Absent)], |_| Ok(DATA))
+            .is_err()
+    );
+
+    // Committed operation cannot be abandoned.
+    w.prepare("done", [write("done", Expected::Absent)], |_| Ok(DATA))?;
+    w.commit("done")?;
+    assert_eq!(w.status("done")?, Status::Committed);
+    assert!(w.abandon("done").is_err());
+    assert_eq!(w.status("done")?, Status::Committed);
+    assert_eq!(fs::read(f.root.join("done"))?, DATA);
+    Ok(())
+}
+
+#[test]
+fn debug_impl_for_workspace_is_non_exhaustive() {
+    let f = Fixture::new();
+    let w = f.open();
+    let rendered = format!("{w:?}");
+    assert!(rendered.contains("Workspace"));
+    assert!(rendered.contains(".."));
+}

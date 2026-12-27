@@ -30,10 +30,25 @@ struct Receipt {
     changes: Vec<Change>,
 }
 
+/// Read-only metadata describing the currently published generation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenerationInfo {
+    pub generation: String,
+    pub digest: Digest,
+}
+
 /// A private store of immutable trees. All writers must use this API.
 pub struct GenerationStore {
     dir: File,
     path: PathBuf,
+}
+
+impl std::fmt::Debug for GenerationStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerationStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A shared lease on one generation. Keep alive for the entire scan or subprocess.
@@ -43,6 +58,15 @@ pub struct ReadView {
     tree: File,
     path: PathBuf,
     _lease: File,
+}
+
+impl std::fmt::Debug for ReadView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadView")
+            .field("path", &self.path)
+            .field("generation", &self.head.generation)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ReadView {
@@ -110,6 +134,15 @@ impl GenerationStore {
             return Err(invalid("invalid generation"));
         }
         Ok(head)
+    }
+
+    /// Inspect the currently published generation without acquiring the writer lock.
+    pub fn current_generation(&self) -> io::Result<GenerationInfo> {
+        let head = self.head()?;
+        Ok(GenerationInfo {
+            generation: head.generation,
+            digest: head.digest,
+        })
     }
 
     /// Pin either the entire previous tree or the entire new tree, even during commit.

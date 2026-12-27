@@ -4,7 +4,9 @@
 
 mod fs;
 mod generations;
-pub use generations::{ForkBackend, GenerationStore, NativeFork, ReadView, StreamCopy};
+pub use generations::{
+    ForkBackend, GenerationInfo, GenerationStore, NativeFork, ReadView, StreamCopy,
+};
 #[cfg(test)]
 mod tests;
 use fs::*;
@@ -99,6 +101,12 @@ struct Plan {
 pub struct Workspace {
     root: File,
     journal: File,
+}
+
+impl std::fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Workspace").finish_non_exhaustive()
+    }
 }
 
 impl Workspace {
@@ -264,6 +272,30 @@ impl Workspace {
             Some(dir) => Ok(phase(&dir)?.0),
             None => Ok(Status::Unprepared),
         }
+    }
+
+    /// Discard an unprepared or prepared (never committed) operation cleanly
+    /// while leaving its ID reserved. Rejects committing and committed operations.
+    pub fn abandon(&self, id: &str) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let dir = directory(&self.journal, &key(id)?)?;
+        let (status, _) = phase(&dir)?;
+        require(matches!(status, Status::Unprepared | Status::Prepared), id)?;
+        discard(&dir, "prepared")?;
+        discard(&dir, "draft")?;
+        let mut staged = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&dir)? {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().to_str()
+                && name.starts_with("new-")
+            {
+                staged.push(name.to_owned());
+            }
+        }
+        for name in staged {
+            discard(&dir, &name)?;
+        }
+        dir.sync_all()
     }
 
     fn run(&self, id: &str, commit: bool) -> io::Result<Report> {
