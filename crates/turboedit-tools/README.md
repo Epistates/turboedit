@@ -7,7 +7,7 @@ use `turboedit-core`.
 
 ## Read a file without opening a snapshot database
 
-Add `turboedit-tools = "0.4"` to your dependencies. Call the following
+Add `turboedit-tools = "0.5"` to your dependencies. Call the following
 function from a Tokio runtime with the project directory as its argument.
 
 ```rust
@@ -44,3 +44,7 @@ fall back to memory and workspace snapshots are unavailable. Check
 
 See the [workspace guide](https://github.com/epistates/turboedit#filesystem-roots)
 for path resolution, tool options and recovery procedures.
+
+## License
+
+Copyright (c) 2026 Epistates, Inc. Licensed under MIT or Apache-2.0, at your option.

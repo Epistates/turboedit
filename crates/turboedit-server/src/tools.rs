@@ -17,7 +17,7 @@ type ToolResult = McpResult<Json<serde_json::Value>>;
 /// MCP-facing options wrapper. The schema accepts a normal object while the
 /// string variant keeps clients that stringify nested arguments working.
 #[derive(Debug, Clone, serde::Serialize, turbomcp::schemars::JsonSchema)]
-#[schemars(crate = "turbomcp::schemars")]
+#[schemars(crate = "turbomcp::schemars", inline)]
 #[serde(untagged)]
 enum ToolOptions<T> {
     Object(T),
@@ -82,28 +82,6 @@ fn protocol_to_mcp(result: ProtocolResult<serde_json::Value>) -> ToolResult {
             },
         },
     }
-}
-
-fn parse_options<T: serde::de::DeserializeOwned>(
-    options: Option<serde_json::Value>,
-) -> McpResult<Option<T>> {
-    options
-        .map(|value| {
-            let value = match value {
-                serde_json::Value::String(json) => serde_json::from_str(&json).map_err(
-                    |error| {
-                        McpError::invalid_params(format!(
-                            "invalid options: expected an object or JSON-encoded object string: {error}"
-                        ))
-                    },
-                )?,
-                other => other,
-            };
-            serde_json::from_value(value).map_err(|error| {
-                McpError::invalid_params(format!("invalid options: {error}"))
-            })
-        })
-        .transpose()
 }
 
 fn parse_typed_options<T: serde::de::DeserializeOwned>(
@@ -558,22 +536,12 @@ impl TurboEditServer {
         open_world = false,
         description = "Perform multiple edit/write/delete operations in a single batch. Returns per-operation success/failure details"
     )]
-    async fn turboedit__batch_edit(&self, operations: Vec<serde_json::Value>) -> ToolResult {
-        use turboedit_tools::BatchEditOp;
+    async fn turboedit__batch_edit(
+        &self,
+        operations: Vec<turboedit_tools::BatchEditOp>,
+    ) -> ToolResult {
         let tools = self.mcp_tools.read().await;
-        // Convert JSON values to BatchEditOp. Invalid operations must not be
-        // silently dropped because that turns malformed requests into partial
-        // successes.
-        let ops: Vec<BatchEditOp> = operations
-            .into_iter()
-            .enumerate()
-            .map(|(idx, v)| {
-                serde_json::from_value(v).map_err(|e| {
-                    McpError::invalid_params(format!("invalid operation {}: {}", idx, e))
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        protocol_to_mcp(tools.batch_edit(ops).await)
+        protocol_to_mcp(tools.batch_edit(operations).await)
     }
 
     /// Create a patch from new content
@@ -1084,10 +1052,10 @@ impl TurboEditServer {
     )]
     async fn turboedit__git_diff(
         &self,
-        options: Option<serde_json::Value>,
+        options: Option<ToolOptions<GitDiffOptions>>,
         root: Option<String>,
     ) -> ToolResult {
-        let opts: GitDiffOptions = parse_options(options)?.unwrap_or_default();
+        let opts: GitDiffOptions = parse_typed_options(options)?.unwrap_or_default();
         let tools = self.tools_for_root(root.as_deref()).await?;
         protocol_to_mcp(tools.git_diff(opts).await)
     }
@@ -1185,10 +1153,10 @@ impl TurboEditServer {
     async fn turboedit__git_commit(
         &self,
         ctx: &CallToolContext,
-        options: serde_json::Value,
+        options: ToolOptions<GitCommitOptions>,
         root: Option<String>,
     ) -> ToolResult {
-        let opts: GitCommitOptions = parse_options(Some(options))?.unwrap();
+        let opts: GitCommitOptions = parse_typed_options(Some(options))?.unwrap();
         let tools = self.tools_for_root(root.as_deref()).await?;
         protocol_to_mcp(tools.git_commit(Some(ctx), opts).await)
     }
@@ -1227,10 +1195,10 @@ impl TurboEditServer {
     async fn turboedit__git_reset(
         &self,
         ctx: &CallToolContext,
-        options: Option<serde_json::Value>,
+        options: Option<ToolOptions<GitResetOptions>>,
         root: Option<String>,
     ) -> ToolResult {
-        let opts: GitResetOptions = parse_options(options)?.unwrap_or(GitResetOptions {
+        let opts: GitResetOptions = parse_typed_options(options)?.unwrap_or(GitResetOptions {
             target: None,
             mode: turboedit_tools::GitResetMode::Mixed,
             paths: vec![],
@@ -1292,10 +1260,10 @@ impl TurboEditServer {
     async fn turboedit__git_stash(
         &self,
         ctx: &CallToolContext,
-        options: serde_json::Value,
+        options: ToolOptions<GitStashOptions>,
         root: Option<String>,
     ) -> ToolResult {
-        let opts: GitStashOptions = parse_options(Some(options))?.unwrap();
+        let opts: GitStashOptions = parse_typed_options(Some(options))?.unwrap();
         let tools = self.tools_for_root(root.as_deref()).await?;
         protocol_to_mcp(tools.git_stash(Some(ctx), opts).await)
     }
@@ -1375,34 +1343,50 @@ mod tests {
 
     #[test]
     fn options_accept_partial_objects_and_reject_invalid_types() {
-        let options = parse_options::<turboedit_tools::BulkOperationOptions>(Some(
-            serde_json::json!({"dry_run": true}),
-        ))
-        .unwrap()
-        .unwrap();
+        let options: ToolOptions<turboedit_tools::BulkOperationOptions> =
+            serde_json::from_value(serde_json::json!({"dry_run": true})).unwrap();
+        let options = parse_typed_options(Some(options)).unwrap().unwrap();
         assert!(options.dry_run);
 
-        let error = parse_options::<turboedit_tools::BulkOperationOptions>(Some(
+        let error = serde_json::from_value::<ToolOptions<turboedit_tools::BulkOperationOptions>>(
             serde_json::json!({"dry_run": "yes"}),
-        ))
+        )
         .unwrap_err();
-        assert!(error.to_string().contains("invalid options"));
+        assert!(error.to_string().contains("invalid options object"));
 
-        let error = parse_options::<turboedit_tools::BulkOperationOptions>(Some(
+        let error = serde_json::from_value::<ToolOptions<turboedit_tools::BulkOperationOptions>>(
             serde_json::json!({"dry_rn": true}),
-        ))
+        )
         .unwrap_err();
         assert!(error.to_string().contains("unknown field"));
 
-        let error = parse_options::<turboedit_tools::ExecOptions>(Some(
+        let error = serde_json::from_value::<ToolOptions<turboedit_tools::ExecOptions>>(
             serde_json::json!({"timeout_secs": 1, "timeotu_secs": 2}),
-        ))
+        )
         .unwrap_err();
         assert!(error.to_string().contains("unknown field"));
 
-        let error = parse_options::<turboedit_tools::GitCommitOptions>(Some(
+        let error = serde_json::from_value::<ToolOptions<turboedit_tools::GitCommitOptions>>(
             serde_json::json!({"message": "test", "no_verfy": true}),
-        ))
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown field"));
+
+        let error = serde_json::from_value::<ToolOptions<turboedit_tools::GitDiffOptions>>(
+            serde_json::json!({"stagd": true}),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown field"));
+
+        let error = serde_json::from_value::<ToolOptions<turboedit_tools::GitResetOptions>>(
+            serde_json::json!({"mode": "invalid"}),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("invalid options object"));
+
+        let error = serde_json::from_value::<ToolOptions<turboedit_tools::GitStashOptions>>(
+            serde_json::json!({"action": "push", "include_untrackd": true}),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("unknown field"));
 
@@ -1414,6 +1398,80 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[tokio::test]
+    async fn git_and_batch_tools_expose_typed_schemas_and_reject_bad_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TurboEditServer::ephemeral(dir.path());
+        let list_ctx = ListToolsContext::new(RequestContext::default());
+        let listed = server
+            .list_tools(&list_ctx, neutral::ListParams::new())
+            .await
+            .unwrap();
+        let by_name: std::collections::BTreeMap<_, _> =
+            listed.tools.iter().map(|t| (t.name.as_str(), t)).collect();
+
+        // Check required vs optional options on Git tools and full $defs schemas.
+        for (name, def_name, required) in [
+            ("turboedit__git_diff", "GitDiffOptions", false),
+            ("turboedit__git_commit", "GitCommitOptions", true),
+            ("turboedit__git_reset", "GitResetOptions", false),
+            ("turboedit__git_stash", "GitStashOptions", true),
+        ] {
+            let schema = &by_name[name].input_schema;
+            let req = schema["required"].as_array().cloned().unwrap_or_default();
+            assert_eq!(
+                req.iter().any(|v| v == "options"),
+                required,
+                "{name} required mismatch: {schema}"
+            );
+            assert!(
+                schema["$defs"][def_name].is_object(),
+                "missing $defs.{def_name} in {name}: {schema}"
+            );
+        }
+
+        // BatchEditOp schema must expose insert_lines.
+        let batch_schema = by_name["turboedit__batch_edit"].input_schema.to_string();
+        assert!(
+            batch_schema.contains("insert_lines"),
+            "missing insert_lines in batch_edit schema: {batch_schema}"
+        );
+
+        // Calling batch_edit with unknown field or malformed op fails with invalid params.
+        let call_ctx = CallToolContext::new(RequestContext::default());
+        let bad_field = server
+            .call_tool(
+                &call_ctx,
+                neutral::CallToolParams::new(
+                    "turboedit__batch_edit",
+                    serde_json::json!({
+                        "operations": [{"type": "edit", "path": "a.txt", "edits": "", "dry_rn": true}]
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
+            .await;
+        assert!(bad_field.is_err() || bad_field.unwrap().is_error);
+
+        let bad_variant = server
+            .call_tool(
+                &call_ctx,
+                neutral::CallToolParams::new(
+                    "turboedit__batch_edit",
+                    serde_json::json!({
+                        "operations": [{"type": "unknown", "path": "a.txt"}]
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
+            .await;
+        assert!(bad_variant.is_err() || bad_variant.unwrap().is_error);
     }
 
     #[test]

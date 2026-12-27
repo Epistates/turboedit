@@ -6,11 +6,100 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-- Dual-licensed first-party code under MIT OR Apache-2.0 (Epistates, Inc.).
-- Retry transient writer lock contention for up to two seconds in both
-  workspace transactions and generation stores. Reader leases remain nonblocking.
-- Updated TurboMCP to 4.0.0-rc.2, Tokio to
-  1.55, json-patch to 6 and tree-sitter-c-sharp to 0.25.
+### Added
+
+- Explicit MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`,
+  `idempotentHint`, `openWorldHint`) on all 65 operations, conservatively
+  aggregated across the 19 grouped tool families and included as
+  `"annotations"` in `list-tools`.
+- Typed `JsonSchema` wiring for `git_diff`, `git_commit`, `git_reset`,
+  `git_stash` (via `ToolOptions<...>`) and `batch_edit` (directly accepting
+  `Vec<BatchEditOp>`).
+- `BatchEditOp::InsertLines` (`type: "insert_lines"`) with read-only
+  `dry_run` support and JSON schema exposure.
+- Global `--log-format text|json` (`TURBOEDIT_LOG_FORMAT`) for structured
+  stderr logs in both `serve` and direct CLI commands.
+- `mcp config --client vscode` and `--client claude-code` output formats
+  (alongside `json` and `codex`).
+- Direct CLI parity: `read-range`, `diff-versions`, `clear-history`, `roots`,
+  `merge`, `patch create`/`apply`, `list-files` filters
+  (`--exclude`, `--file-type`, `--min-size`, `--max-size`, `--offset`,
+  `--limit`, `--in-root`), and `replace` flags
+  (`--whole-word`, `--path`, `--in-root`).
+- Expanded tree-sitter symbol extraction across `.tsx`, `.jsx`, `.c`, `.hh`,
+  and `.hxx`, covering Rust structs/enums/traits/impls/mods/type
+  aliases/consts/statics/macros, TypeScript
+  interfaces/types/enums/abstract classes, C# enums/namespaces, C/C++ enums,
+  and Java annotations, plus trimmed `SemanticItem::signature` and cached
+  `OnceLock<Query>` compilation.
+- `turboedit-core` ergonomics: `Error::code`, `Error::is_client_error`,
+  `EditConfig::exact_only`, `MatchStrategy::is_exact`, `DiffStats`,
+  `diff_stats`, and runnable crate doctests (`DiffStats`/`diff_stats` also
+  re-exported from `turboedit-tools`).
+- `turboedit-workspace` APIs: `Workspace::abandon`, `GenerationInfo`,
+  `GenerationStore::current_generation`, and `Debug` implementations for
+  `Workspace`, `GenerationStore`, and `ReadView`.
+- `StandardResponse::with_error_code` (`error_code` omitted when `None`).
+- `PolicyConfig::with_extra_allow` and `PolicyConfig::with_extra_deny`
+  deduplicating builders.
+
+### Changed
+
+- Dual-licensed first-party code under `MIT OR Apache-2.0` (Epistates, Inc.),
+  packaging `LICENSE-MIT` and `LICENSE-APACHE` in all four crates.
+- Updated Rust MSRV and CI toolchain to `1.101`, added workspace
+  `unsafe_code = "forbid"` lint, and upgraded dependencies including
+  `turbomcp` and `turbomcp-telemetry` from `4.0.0-rc.2` to stable `4.0.0`,
+  `tokio` to `1.55`, `json-patch` to `6`, `rustix` to `1.1.7`, `thiserror`
+  to `2.0.24`, and `tree-sitter-c-sharp` to `0.25.1`.
+- Retry transient writer lock contention for up to two seconds (`LOCK_WAIT`)
+  in both workspace transactions and generation stores. Reader leases remain
+  nonblocking.
+- Flattened and deduplicated `anyOf` arrays when merging conflicting option
+  schemas across grouped tool families.
+- Set `#[turbomcp::server(name = "turboedit", version = env!("CARGO_PKG_VERSION"))]`.
+- Accelerated `find_fuzzy_match` with an exact character-frequency
+  Levenshtein lower bound, scanned `find_in_file`/`find_in_files` in linear
+  time via `find_matches_in_content`, sorted `find_in_files` and
+  `list_files_recursive` output, determined dominant line endings once per
+  `apply_blocks` call, skipped unique file sizes with streaming BLAKE3 in
+  `find_duplicates`, parallelized `env_info` toolchain probes via `JoinSet`,
+  and avoided redundant pre-snapshot reads in `McpTools::write_file`.
+- Eliminated double rate-limiter charges in batch, workspace snapshot,
+  find-and-replace, snapshot, and rollback helpers.
+- Fixed `edit_file` metrics to distinguish exact vs fallback match
+  strategies, cleaned up multi-line policy denial messages, and updated
+  `restore_workspace_snapshot` description to reflect best-effort rollback.
+
+### Fixed
+
+- Re-indent replacement lines by the matched leading-whitespace delta during
+  `MatchStrategy::IndentationNormalized` edits while preserving relative
+  indentation.
+- Reject empty `SEARCH` blocks on non-empty files with `Error::InvalidInput`.
+- Fixed `read_file_lines`/`read_file_head` `truncated` detection,
+  `read_file_tail` off-by-one when lacking a trailing newline, and hidden
+  directory pruning in `list_files_recursive` when `respect_gitignore` is
+  disabled.
+- Fixed `git_branch_list` remote detection for non-`origin` remotes,
+  rejected `line == Some(0)` in `git_blame`, rejected empty/whitespace commit
+  messages in `git_commit`, and rejected `timeout_secs == Some(0)` in `exec`.
+- Guarded negative SQLite timestamps in `list_snapshots` and replaced
+  `INSERT OR REPLACE` with `ON CONFLICT DO UPDATE` plus a single window-query
+  `purge_per_file_limit` preserving workspace-referenced snapshots.
+- Enforced lowercase-ASCII or digit first byte on profile names to match the
+  validation error message.
+
+### Security
+
+- Logged a startup warning when HTTP or WebSocket binds to a non-loopback
+  address.
+- Enabled SQLite `PRAGMA busy_timeout = 5000` and `PRAGMA foreign_keys = ON`.
+- Synced the parent directory after atomic rename on Unix in `atomic_write`,
+  restricted `.lock` and `roots.json` to mode `0600` on Unix, and prevented
+  `tree` from following symlinks outside confinement or into directory cycles.
+- Normalized exec policy keys across path separators and case (and stripped
+  Windows executable extensions on Windows).
 
 ## [0.5.0] - 2026-12-12
 

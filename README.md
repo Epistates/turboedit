@@ -26,8 +26,13 @@ written.
 - **Snapshots** — content-addressed file snapshots and transactional
   workspace snapshots in SQLite with WAL mode. A degraded in-memory fallback
   is explicitly reported by `health_check`.
-- **Semantic navigation** — tree-sitter symbol extraction for Rust, Python,
-  JavaScript, TypeScript, Go, C#, C++, and Java.
+- **Semantic navigation** — tree-sitter symbol extraction across Rust,
+  Python, JavaScript (`.js`/`.jsx`), TypeScript (`.ts`/`.tsx`), Go, C#,
+  C/C++ (`.c`/`.cc`/`.cpp`/`.cxx`/`.h`/`.hh`/`.hxx`/`.hpp`), and Java,
+  including item signatures and expanded structural definitions (Rust
+  structs/enums/traits/impls/mods/type aliases/consts/statics/macros,
+  TypeScript interfaces/types/enums/abstract classes, C# enums/namespaces,
+  C/C++ enums, and Java annotations).
 - **Workspace tooling** — SIMD search, `.gitignore`-aware traversal, JSON
   operations, typed git tools, policy-gated process execution, and MCP
   elicitation for approval.
@@ -49,11 +54,11 @@ written.
 
 ### Requirements
 
-- Rust 1.95 or newer (edition 2024).
+- Rust 1.101 or newer (edition 2024).
 - Git on `PATH` for the `git_*` tools.
 - A C compiler for the bundled SQLite build.
 
-TurboEdit uses the published `turbomcp` 4.0.0-rc.2 crates from crates.io.
+TurboEdit uses the published `turbomcp` 4.0.0 crates from crates.io.
 A sibling TurboMCP checkout is not required.
 
 ### Build and install from source
@@ -74,8 +79,10 @@ turboedit --working-dir /path/to/project list-tools --format pretty
 ```
 
 `list-tools` is generated from the registered MCP server catalog and includes
-19 tools covering 65 operations with their input/output schemas. It is side-effect-free: it does
-not create a `.turboedit` directory.
+19 tools covering 65 operations with their input/output schemas and MCP
+`ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+`openWorldHint`). It is side-effect-free: it does not create a `.turboedit`
+directory.
 
 ## Project profiles
 
@@ -90,8 +97,14 @@ turboedit profile create app /path/to/app --access read-write
 # Print entries for ~/.codex/config.toml
 turboedit mcp config docs app --client codex
 
-# Or print an mcpServers object for JSON clients
-turboedit mcp config docs app
+# Print VS Code mcp.json ("servers") entries
+turboedit mcp config docs app --client vscode
+
+# Print Claude Code registration commands
+turboedit mcp config docs app --client claude-code
+
+# Or print an mcpServers object for JSON clients (default)
+turboedit mcp config docs app --client json
 ```
 
 Merge the output into your client configuration and restart the client.
@@ -424,12 +437,14 @@ turboedit serve --transport stdio \
 
 Running `turboedit` without a subcommand starts the stdio server. Logs go to
 stderr so stdout remains protocol-clean. `--log-level` and `RUST_LOG` control
-verbosity.
+verbosity, and `--log-format text|json` (`TURBOEDIT_LOG_FORMAT`) selects text
+or structured JSON log lines.
 
 HTTP and WebSocket transports do not add authentication or TLS. The default
-bind address is loopback; keep it there, or place the server behind an
-authenticated TLS reverse proxy. Do not expose an unauthenticated listener to
-an untrusted network.
+bind address is loopback; binding to a non-loopback address logs a startup
+warning. Keep it on loopback, or place the server behind an authenticated TLS
+reverse proxy. Do not expose an unauthenticated listener to an untrusted
+network.
 
 ## Direct CLI
 
@@ -446,6 +461,23 @@ turboedit --working-dir /path/to/project health --format pretty
 # Address a non-default root
 turboedit --root app=/path/to/app --root docs=/path/to/docs \
   read @docs/guide.md
+
+# Additional CLI operations
+turboedit --working-dir /path/to/project read-range src/main.rs --start 0 --end 128
+turboedit --working-dir /path/to/project list-files \
+  --exclude 'target/**' --file-type rs --min-size 128 --max-size 65536 \
+  --offset 0 --limit 25 --in-root .
+turboedit --working-dir /path/to/project replace old new \
+  --whole-word --path 'src/**' --in-root . --dry-run
+turboedit --working-dir /path/to/project diff-versions src/main.rs HASH1 HASH2
+turboedit --working-dir /path/to/project merge src/main.rs \
+  --base-hash HASH --from-file theirs.rs
+turboedit --working-dir /path/to/project patch create src/main.rs \
+  --from-file proposed.rs
+turboedit --working-dir /path/to/project patch apply src/main.rs \
+  --patch-file change.patch
+turboedit --working-dir /path/to/project clear-history src/main.rs
+turboedit --working-dir /path/to/project roots
 ```
 
 Direct CLI output is a JSON envelope by default. `--format pretty` indents
@@ -487,6 +519,13 @@ arguments. For example, call `turboedit__json` with the following input.
 A tool-level grant covers every command in that family, including writes in
 `json`, `batch`, `file`, `directory`, `patch`, and `snapshot`. Server-side
 permission checks still apply to each operation.
+
+Every operation declares explicit MCP `ToolAnnotations` (`readOnlyHint`,
+`destructiveHint`, `idempotentHint`, and `openWorldHint`). The 19 grouped
+tools aggregate those hints conservatively across their member commands
+(`readOnlyHint` and `idempotentHint` require all commands; `destructiveHint`
+and `openWorldHint` trigger if any command sets them). `turboedit list-tools`
+emits the same camelCase `"annotations"` object for each entry.
 
 Use `turboedit__find` with `command: "files"` to combine a root-relative glob
 with extension, exclusion, depth, hidden-file, ignore and inclusive byte-size
@@ -640,6 +679,10 @@ file's dominant line-ending style.
 - `insert_lines` inserts text before a 1-indexed line (`line_count + 1`
   appends), preserving line endings. It supports the same `dry_run` and
   `expected_hash` safeguards as `edit_file`.
+- `batch_edit` accepts typed `BatchEditOp` entries (`edit`, `insert_lines`,
+  `write`, `delete`), including `{"type": "insert_lines", "path": "...",
+  "line": 1, "content": "...", "expected_hash": null, "dry_run": false}`.
+  Unknown fields are rejected.
 
 `merge_file` uses `reconcile-text` line reconciliation to preserve both
 sides' edits. It is conflict-free text reconciliation, not semantic conflict

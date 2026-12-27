@@ -21,9 +21,11 @@ Run the [generation example](examples/generations.rs) with
    parent. This creates a private store with an empty tree. Seed the first
    generation with writes from your CAS. Use `GenerationStore::open` on restart.
 2. Call `store.read()` once per scan or job. Hold the returned `ReadView`
-   until the last read finishes. Use `view.capture` for confined reads. For a
-   trusted read-only subprocess, use `view.path()` and keep the view alive
-   until the process exits. Taking a fresh view per file can mix versions.
+   until the last read finishes. Use `store.current_generation()` for a
+   lock-free snapshot of the published generation ID and digest. Use
+   `view.capture` for confined reads. For a trusted read-only subprocess, use
+   `view.path()` and keep the view alive until the process exits. Taking a
+   fresh view per file can mix versions.
 3. Pass that view, an operation ID, edits, a CAS reader and a `ForkBackend`
    to `store.prepare`. The store forks the tree privately, checks it against
    the published digest, applies the edits and syncs a prepared receipt.
@@ -90,6 +92,9 @@ rename and directory sync.
 | Committed | The receipt describes the verified state at commit time. Replays return that receipt and leave subsequent edits alone. |
 
 After an error use `status(id)` to inspect the phase without replaying.
+Use `abandon(id)` to discard an `Unprepared` or `Prepared` operation cleanly
+while keeping its ID reserved; `Committing` and `Committed` operations are
+rejected.
 Operation directories use the lowercase BLAKE3 hex digest of the ID. Keep
 receipts until the audit log is reconciled. Retiring a completed or abandoned
 preparation is the caller's responsibility. Never remove a committing journal.

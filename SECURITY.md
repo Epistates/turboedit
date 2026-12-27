@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes target the current `0.4.x` release line. TurboEdit is
+Security fixes target the current `0.5.x` release line. TurboEdit is
 pre-1.0 software; review the changelog and test upgrades before deploying a
 new version.
 

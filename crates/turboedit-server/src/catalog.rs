@@ -46,6 +46,31 @@ const FAMILIES: &[Family] = &[
 
 type Index = BTreeMap<String, Arc<neutral::Tool>>;
 
+/// Recursively flatten `anyOf` unions (ignoring wrapper `description` text so
+/// `Option<ToolOptions<T>>` merges cleanly into a flat deduplicated union).
+fn flatten_any_of(schema: Value) -> Vec<Value> {
+    match schema {
+        Value::Object(mut map)
+            if matches!(map.get("anyOf"), Some(Value::Array(_)))
+                && map.keys().all(|k| k == "anyOf" || k == "description") =>
+        {
+            let Some(Value::Array(items)) = map.remove("anyOf") else {
+                unreachable!()
+            };
+            items.into_iter().flat_map(flatten_any_of).collect()
+        }
+        other => vec![other],
+    }
+}
+
+fn push_unique_branches(out: &mut Vec<Value>, schema: Value) {
+    for candidate in flatten_any_of(schema) {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+}
+
 impl Family {
     fn definition(&self, tools: &mut Index) -> McpResult<neutral::Tool> {
         let mut properties = Map::new();
@@ -104,32 +129,9 @@ impl Family {
                     .entry(key.clone())
                     .or_insert_with(|| field.clone());
                 if shared != field {
-                    let mut branches = match &mut *shared {
-                        Value::Object(map)
-                            if map.len() == 1
-                                && matches!(map.get("anyOf"), Some(Value::Array(_))) =>
-                        {
-                            match map.remove("anyOf") {
-                                Some(Value::Array(arr)) => arr,
-                                _ => unreachable!(),
-                            }
-                        }
-                        other => vec![std::mem::take(other)],
-                    };
-                    let incoming = match field {
-                        Value::Object(map)
-                            if map.len() == 1
-                                && matches!(map.get("anyOf"), Some(Value::Array(_))) =>
-                        {
-                            map["anyOf"].as_array().unwrap().clone()
-                        }
-                        other => vec![other.clone()],
-                    };
-                    for candidate in incoming {
-                        if !branches.contains(&candidate) {
-                            branches.push(candidate);
-                        }
-                    }
+                    let mut branches = Vec::new();
+                    push_unique_branches(&mut branches, std::mem::take(shared));
+                    push_unique_branches(&mut branches, field.clone());
                     *shared = if branches.len() == 1 {
                         branches.pop().unwrap()
                     } else {
@@ -139,6 +141,18 @@ impl Family {
             }
             fields.insert("command".into(), json!({"const":command}));
             variants.push(branch);
+        }
+        // Flatten any nested anyOf on single-handler properties (e.g. Option<ToolOptions<T>>).
+        for schema in properties.values_mut() {
+            if matches!(schema.get("anyOf"), Some(Value::Array(_))) {
+                let mut branches = Vec::new();
+                push_unique_branches(&mut branches, std::mem::take(schema));
+                *schema = if branches.len() == 1 {
+                    branches.pop().unwrap()
+                } else {
+                    json!({"anyOf": branches})
+                };
+            }
         }
         // Avoid repeating identical type constraints for every variant.
         for branch in &mut variants {
@@ -362,5 +376,32 @@ mod tests {
                 );
             }
         }
+
+        let git_write_opts =
+            &grouped.tools["turboedit__git_write"].input_schema["properties"]["options"];
+        let any_of = git_write_opts["anyOf"]
+            .as_array()
+            .expect("git_write.options should have flat anyOf");
+        let mut unique = std::collections::HashSet::new();
+        for branch in any_of {
+            assert!(
+                unique.insert(branch.to_string()),
+                "duplicate anyOf branch in git_write.options: {branch}"
+            );
+        }
+        for def_ref in [
+            "#/$defs/GitCommitOptions",
+            "#/$defs/GitResetOptions",
+            "#/$defs/GitStashOptions",
+        ] {
+            assert!(
+                any_of.iter().any(|b| b["$ref"] == def_ref),
+                "missing {def_ref} in git_write.options.anyOf: {git_write_opts}"
+            );
+        }
+        assert!(
+            any_of.iter().any(|b| b["type"] == "string"),
+            "missing string branch in git_write.options.anyOf: {git_write_opts}"
+        );
     }
 }

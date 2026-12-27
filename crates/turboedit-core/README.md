@@ -23,7 +23,7 @@ reconciliation.
 
 ```toml
 [dependencies]
-turboedit-core = "0.4"
+turboedit-core = "0.5"
 ```
 
 ## Basic Usage
@@ -111,9 +111,11 @@ fn main() -> turboedit_core::Result<()> {
 The fallback order is:
 
 1. Exact byte match.
-2. Indentation-normalized match.
+2. Indentation-normalized match (re-indents replacement lines by the matched
+   leading-whitespace delta while preserving relative indentation).
 3. Whitespace-normalized match.
-4. Fuzzy Levenshtein match above the configured similarity threshold.
+4. Fuzzy Levenshtein match above the configured similarity threshold,
+   accelerated by an exact character-frequency lower bound.
 
 Fallback matches record warnings. If more than one location is equally valid,
 the operation returns `Error::AmbiguousMatch` unless `allow_ambiguous` was
@@ -139,8 +141,10 @@ let config = EditConfig {
 let engine = EditEngine::with_config(config);
 ```
 
-For exact-only matching, set `enable_fuzzy_matching`,
-`normalize_indentation`, and `normalize_whitespace` to `false`.
+For exact-only matching, use `EditConfig::exact_only()` (all fallbacks and
+`allow_ambiguous` disabled). `MatchStrategy::is_exact()` checks whether a
+reported strategy was an exact match. Use `diff_stats(old, new)` to compute
+`DiffStats { lines_added, lines_removed, hunks }`.
 
 ## SEARCH/REPLACE Format
 
@@ -215,7 +219,10 @@ The main error type includes these variants.
 - `External(...)` for protocol-layer control flow
 
 Match failures retain their typed variants so MCP and CLI callers can give
-the model actionable correction guidance.
+the model actionable correction guidance. `Error::code(&self)` returns a
+stable machine-readable string (such as `"HASH_MISMATCH"` or
+`"AMBIGUOUS_MATCH"`), and `Error::is_client_error(&self)` distinguishes
+caller-fixable errors from I/O and internal failures.
 
 ## Testing
 

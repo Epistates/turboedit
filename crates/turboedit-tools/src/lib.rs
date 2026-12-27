@@ -80,6 +80,6 @@ pub use response::StandardResponse;
 pub use roots::{AccessMode, NamedRoot, ResolvedRootPath, RootInfo, RootResolver};
 pub use semantic::{Language, SemanticEngine, SemanticItem};
 pub use turboedit_core::{
-    ConflictRegion, EditConfig, EditEngine, EditResult, MatchStrategy,
-    MergeResult as CoreMergeResult, SearchReplaceBlock, SearchResult, SnapshotInfo,
+    ConflictRegion, DiffStats, EditConfig, EditEngine, EditResult, MatchStrategy,
+    MergeResult as CoreMergeResult, SearchReplaceBlock, SearchResult, SnapshotInfo, diff_stats,
 };

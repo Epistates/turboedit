@@ -41,6 +41,10 @@ a view. This closes the race with cleanup without holding the writer lock
 while a reader scans. Writers hold a separate exclusive lock. A durable
 `publishing` receipt prevents competing publications during crash recovery.
 The store uses the in-place engine only inside a private candidate tree.
+`GenerationStore::current_generation` inspects the published generation and
+digest without acquiring the writer lock. `Workspace::abandon` discards an
+`Unprepared` or `Prepared` in-place operation cleanly while keeping its ID
+reserved and rejecting `Committing` or `Committed` operations.
 
 The `ForkBackend` extension point copies individual files. For agent jobs
 that require writable Git worktrees, the caller can provision an isolated
@@ -58,13 +62,13 @@ does not require a worktree provider or automatically switch running jobs.
 | Fuzzy comparison | `strsim` | Levenshtein distance and similarity |
 | Diff and patch | `diffy` | Unified diff creation and patch application |
 | Reconciliation | `reconcile-text` | Line-tokenized three-way text reconciliation |
-| Semantic analysis | `tree-sitter` | Symbol extraction for eight language families |
-| Snapshot storage | `rusqlite` | Transactional SQLite storage with WAL mode |
+| Semantic analysis | `tree-sitter` | Cached `OnceLock<Query>` symbol extraction with signatures across Rust, Python, JS/JSX, TS/TSX, Go, C#, C/C++, and Java |
+| Snapshot storage | `rusqlite` | Transactional SQLite storage with WAL mode, `busy_timeout = 5000`, `foreign_keys = ON`, and `ON CONFLICT DO UPDATE` |
 | Git integration | `gix` | Native status and repository inspection |
-| Duplicate detection | `blake3` | Fast content hashing |
+| Duplicate detection | `blake3` | Size pre-filtering plus streaming content hashing |
 | Edit hashes | `sha2` + `unicode-normalization` | SHA-256 over NFC-normalized UTF-8 |
 | Timestamps | `jiff` | RFC 3339 timestamps for workspace snapshots |
-| MCP | `turbomcp` 4.0.0-rc.2 (crates.io) | Tool schemas, dispatch, elicitation, and transports |
+| MCP | `turbomcp` 4.0.0 (crates.io) | Tool schemas, annotations, dispatch, elicitation, and transports |
 
 There is no `similar`, `dissimilar`, or `gix-object` dependency. The core
 text hash uses SHA-256. Duplicate detection and workspace transactions use
@@ -72,14 +76,19 @@ BLAKE3.
 
 ## Request And Dispatch Flow
 
-1. TurboMCP derives 65 operation schemas from the Rust handler signatures.
-   The binary uses `catalog.rs` for both discovery and serving. It projects
-   those schemas into 16 command families and three standalone tools.
-   Each family exposes top-level fields for named options and a `oneOf`
-   branch per command for exact validation. The dispatcher removes the
-   selector and forwards the original call context to the typed handler.
-   `--legacy-tools` selects the individual handlers. Rust embedders can call
-   `server.catalog(false).await?` before building the grouped server.
+1. TurboMCP derives 65 operation schemas and explicit `ToolAnnotations`
+   from the Rust handler signatures, including typed `ToolOptions<...>`
+   wrappers for list, replace, bulk, exec, and all Git option structs as well
+   as typed `BatchEditOp` entries. The binary uses `catalog.rs` for both
+   discovery and serving. It projects those schemas into 16 command families
+   and three standalone tools. Each family exposes top-level fields for named
+   options (flattening and deduplicating `anyOf` branches across variants so
+   properties never nest `anyOf`), conservatively aggregated
+   `ToolAnnotations`, and a `oneOf` branch per command for exact validation.
+   The dispatcher removes the selector and forwards the original call context
+   to the typed handler. `--legacy-tools` selects the individual handlers.
+   Rust embedders can call `server.catalog(false).await?` before building the
+   grouped server.
 2. Handlers convert the protocol result into `Json<serde_json::Value>` so MCP
    responses carry `structuredContent` plus a text mirror.
 3. `McpTools` applies the common `StandardResponse` envelope and delegates to
@@ -186,16 +195,24 @@ save the previous content through the snapshot store and return its hash for
 
 Text mutations use the same atomic-write helper:
 content is written to a unique temporary sibling, flushed and synced, then
-renamed over the destination. Existing permissions are copied to the
-temporary file. The helper removes its temporary file on failure and never
-exposes a partially written destination.
+renamed over the destination, followed by syncing the parent directory on
+Unix. Existing permissions are copied to the temporary file. The helper
+removes its temporary file on failure and never exposes a partially written
+destination.
 
 The core matching cascade is:
 
 1. Exact byte match.
-2. Indentation-normalized match.
+2. Indentation-normalized match (adjusting replacement lines by the matched
+   leading-whitespace delta while preserving relative indentation).
 3. Whitespace-normalized match.
-4. Similarity-based fuzzy match.
+4. Similarity-based fuzzy match accelerated by an exact character-frequency
+   Levenshtein lower bound before invoking `strsim::levenshtein`.
+
+Single-file and multi-file substring search share a linear-time
+`find_matches_in_content` scanner, and duplicate detection skips unique file
+sizes before streaming BLAKE3 hashes. Toolchain version probes in `env_info`
+run concurrently via `tokio::task::JoinSet`.
 
 Every fallback reports its strategy and warnings. Multiple equally good
 fallback matches produce `AmbiguousMatch`; the engine does not silently pick
@@ -276,7 +293,8 @@ JSON operations have deliberately distinct contracts:
 
 ## Observability And Health
 
-Tracing writes to stderr. Optional OTLP export is available with the `otlp`
+Tracing writes to stderr in text or JSON format (`--log-format text|json` /
+`TURBOEDIT_LOG_FORMAT`). Optional OTLP export is available with the `otlp`
 feature, while `--enable-metrics` installs a local meter provider when OTLP is
 not compiled in.
 

@@ -2,7 +2,7 @@
 
 ## Development setup
 
-TurboEdit requires Rust 1.95 or newer. Clone the repository and build the
+TurboEdit requires Rust 1.101 or newer. Clone the repository and build the
 workspace; TurboMCP is resolved from crates.io, so no sibling checkout is
 needed.
 
