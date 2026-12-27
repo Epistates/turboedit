@@ -791,4 +791,4 @@ confinement, policy enforcement, and CLI/MCP catalog consistency.
 
 ## License
 
-[MIT](LICENSE)
+Copyright (c) 2026 Epistates, Inc. Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

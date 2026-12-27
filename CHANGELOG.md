@@ -6,7 +6,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-- Added the MIT license text and updated TurboMCP to 4.0.0-rc.2, Tokio to
+- Dual-licensed first-party code under MIT OR Apache-2.0 (Epistates, Inc.).
+- Retry transient writer lock contention for up to two seconds in both
+  workspace transactions and generation stores. Reader leases remain nonblocking.
+- Updated TurboMCP to 4.0.0-rc.2, Tokio to
   1.55, json-patch to 6 and tree-sitter-c-sharp to 0.25.
 
 ## [0.5.0] - 2026-12-12

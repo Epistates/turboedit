@@ -105,7 +105,11 @@ attributes are outside the write contract.
 
 ## In-place concurrency
 
-Journal operations take a nonblocking advisory lock. Coordinate other writers
+Journal and generation-store writers retry a busy advisory lock for up to two
+seconds before returning `WouldBlock`. This tolerates a short-lived duplicate
+lock descriptor inherited by a child process before exec. Other lock errors
+return immediately. `prune` still checks reader leases without waiting.
+Coordinate other writers
 and keep the directory tree and mount points stable. Open directory handles
 stay attached to their inodes even if moved. The library checks identities
 and digests, but cannot isolate a workspace from unrelated writers with
@@ -117,3 +121,8 @@ renames prevent overwriting a competing creator. A conflicting replacement
 can block recovery. Inspect both the workspace and journal before resolving
 such a conflict. Backups are removed only after the committed receipt is
 synced. Durability depends on the filesystem honoring sync and rename.
+
+## License
+
+Copyright (c) 2026 Epistates, Inc. Licensed under MIT or Apache-2.0, at your option.
+See [the repository license files](https://github.com/epistates/turboedit#license).

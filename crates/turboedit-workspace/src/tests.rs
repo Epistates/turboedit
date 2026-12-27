@@ -195,3 +195,37 @@ fn generation_crash_boundary() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// A copy of the lock descriptor outlives its owner while a child forked at that moment has not
+/// yet exec'd. The next operation must wait that out instead of failing at once.
+#[test]
+fn lock_held_briefly_by_another_descriptor_is_waited_for() -> io::Result<()> {
+    let (_tmp, root, w) = fixture()?;
+    let holder = fs::File::open(root.with_file_name("journal").join("lock"))?;
+    holder.try_lock().map_err(io::Error::from)?;
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(holder);
+    });
+    w.commit("op")?;
+    release.join().unwrap();
+    assert_eq!(w.status("op")?, Status::Committed);
+    Ok(())
+}
+
+/// A lock that stays held is still reported, after the wait.
+#[test]
+fn lock_that_stays_held_fails_with_would_block() -> io::Result<()> {
+    let (_tmp, root, w) = fixture()?;
+    let holder = fs::File::open(root.with_file_name("journal").join("lock"))?;
+    holder.try_lock().map_err(io::Error::from)?;
+    let started = std::time::Instant::now();
+    let err = w.commit("op").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+    assert!(started.elapsed() >= LOCK_WAIT);
+    assert!(!root.join("first").exists());
+    assert_eq!(fs::read(root.join("second"))?, b"old");
+    drop(holder);
+    assert_eq!(w.status("op")?, Status::Prepared);
+    Ok(())
+}

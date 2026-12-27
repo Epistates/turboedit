@@ -124,13 +124,32 @@ impl Workspace {
     }
 }
 
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn exclusive(dir: &File) -> io::Result<File> {
     let lock = match create(dir, "lock") {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => open(dir, "lock")?,
         result => result?,
     };
-    lock.try_lock()?;
-    Ok(lock)
+    // A concurrent fork can keep a duplicate descriptor alive until exec, even
+    // after the previous writer closed its lock. Retry only contention, on the
+    // same descriptor, before starting any transaction work.
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    let mut delay = std::time::Duration::from_micros(200);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                std::thread::sleep(delay.min(remaining));
+                delay = (delay * 2).min(std::time::Duration::from_millis(20));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
 }
 
 impl Workspace {

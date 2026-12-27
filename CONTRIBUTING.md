@@ -49,4 +49,4 @@ the behavior change, security impact, and validation performed. Keep
 unrelated refactors out of the same pull request.
 
 By contributing, you agree that your contributions are licensed under the
-repository's MIT license.
+repository's dual-license terms (MIT OR Apache-2.0).

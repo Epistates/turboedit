@@ -229,4 +229,4 @@ reconciliation.
 
 ## License
 
-MIT
+Copyright (c) 2026 Epistates, Inc. Licensed under MIT or Apache-2.0, at your option.
