@@ -1048,3 +1048,412 @@ async fn test_json_set_rejects_unclosed_bracket_path() {
     assert!(!result.success);
     assert!(result.error.unwrap().contains("unclosed bracket"));
 }
+
+// ========== Regression Tests ==========
+
+#[tokio::test]
+async fn test_read_file_lines_and_head_truncated_flag() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = test_tools(temp_dir.path());
+    tools
+        .write_file("lines.txt", "line1\nline2\nline3\nline4\n")
+        .await
+        .unwrap();
+
+    // Strictly fewer lines than file -> truncated: true
+    let head = tools.read_file_head("lines.txt", 2).await.unwrap();
+    assert_eq!(head.content, "line1\nline2\n");
+    assert!(head.truncated);
+
+    let mid = tools
+        .read_file_lines("lines.txt", 2, Some(3))
+        .await
+        .unwrap();
+    assert_eq!(mid.content, "line2\nline3\n");
+    assert!(mid.truncated);
+
+    // Exactly up to EOF -> truncated: false
+    let exact = tools
+        .read_file_lines("lines.txt", 1, Some(4))
+        .await
+        .unwrap();
+    assert_eq!(exact.content, "line1\nline2\nline3\nline4\n");
+    assert!(!exact.truncated);
+
+    let head_all = tools.read_file_head("lines.txt", 4).await.unwrap();
+    assert_eq!(head_all.content, "line1\nline2\nline3\nline4\n");
+    assert!(!head_all.truncated);
+
+    // Past EOF -> truncated: false
+    let past = tools.read_file_head("lines.txt", 10).await.unwrap();
+    assert_eq!(past.content, "line1\nline2\nline3\nline4\n");
+    assert!(!past.truncated);
+
+    // Unbounded end_line -> truncated: false
+    let unbounded = tools.read_file_lines("lines.txt", 3, None).await.unwrap();
+    assert_eq!(unbounded.content, "line3\nline4\n");
+    assert!(!unbounded.truncated);
+
+    // File without trailing newline
+    tools.write_file("no_nl.txt", "a\nb\nc").await.unwrap();
+    let partial = tools.read_file_head("no_nl.txt", 2).await.unwrap();
+    assert_eq!(partial.content, "a\nb\n");
+    assert!(partial.truncated);
+
+    let all = tools.read_file_head("no_nl.txt", 3).await.unwrap();
+    assert_eq!(all.content, "a\nb\nc");
+    assert!(!all.truncated);
+
+    // Empty file
+    tools.write_file("empty.txt", "").await.unwrap();
+    let empty = tools.read_file_head("empty.txt", 5).await.unwrap();
+    assert_eq!(empty.content, "");
+    assert!(!empty.truncated);
+}
+
+#[tokio::test]
+async fn test_read_file_tail_edge_cases() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = test_tools(temp_dir.path());
+
+    // Empty file
+    tools.write_file("empty.txt", "").await.unwrap();
+    let r = tools.read_file_tail("empty.txt", 3).await.unwrap();
+    assert_eq!(r.content, "");
+    assert!(!r.truncated);
+
+    // Single line with trailing newline
+    tools.write_file("one_nl.txt", "hello\n").await.unwrap();
+    let r = tools.read_file_tail("one_nl.txt", 1).await.unwrap();
+    assert_eq!(r.content, "hello\n");
+    assert!(!r.truncated);
+
+    // Single line without trailing newline
+    tools.write_file("one_no_nl.txt", "hello").await.unwrap();
+    let r = tools.read_file_tail("one_no_nl.txt", 1).await.unwrap();
+    assert_eq!(r.content, "hello");
+    assert!(!r.truncated);
+
+    // Multiple lines WITH trailing newline
+    tools.write_file("with_nl.txt", "a\nb\nc\n").await.unwrap();
+    let r1 = tools.read_file_tail("with_nl.txt", 1).await.unwrap();
+    assert_eq!(r1.content, "c\n");
+    assert!(r1.truncated);
+    let r2 = tools.read_file_tail("with_nl.txt", 2).await.unwrap();
+    assert_eq!(r2.content, "b\nc\n");
+    assert!(r2.truncated);
+    let r3 = tools.read_file_tail("with_nl.txt", 3).await.unwrap();
+    assert_eq!(r3.content, "a\nb\nc\n");
+    assert!(!r3.truncated);
+    let r10 = tools.read_file_tail("with_nl.txt", 10).await.unwrap();
+    assert_eq!(r10.content, "a\nb\nc\n");
+    assert!(!r10.truncated);
+
+    // Multiple lines WITHOUT trailing newline (off-by-one regression)
+    tools.write_file("no_nl.txt", "a\nb\nc").await.unwrap();
+    let r1 = tools.read_file_tail("no_nl.txt", 1).await.unwrap();
+    assert_eq!(r1.content, "c");
+    assert!(r1.truncated);
+    let r2 = tools.read_file_tail("no_nl.txt", 2).await.unwrap();
+    assert_eq!(r2.content, "b\nc");
+    assert!(r2.truncated);
+    let r3 = tools.read_file_tail("no_nl.txt", 3).await.unwrap();
+    assert_eq!(r3.content, "a\nb\nc");
+    assert!(!r3.truncated);
+    let r10 = tools.read_file_tail("no_nl.txt", 10).await.unwrap();
+    assert_eq!(r10.content, "a\nb\nc");
+    assert!(!r10.truncated);
+
+    // CRLF with and without trailing CRLF
+    tools
+        .write_file("crlf_nl.txt", "a\r\nb\r\nc\r\n")
+        .await
+        .unwrap();
+    let r = tools.read_file_tail("crlf_nl.txt", 2).await.unwrap();
+    assert_eq!(r.content, "b\r\nc\r\n");
+    assert!(r.truncated);
+
+    tools
+        .write_file("crlf_no_nl.txt", "a\r\nb\r\nc")
+        .await
+        .unwrap();
+    let r = tools.read_file_tail("crlf_no_nl.txt", 2).await.unwrap();
+    assert_eq!(r.content, "b\r\nc");
+    assert!(r.truncated);
+
+    // Multi-chunk (> 8 KiB) with and without trailing newline
+    let mut big_with_nl = String::new();
+    for i in 1..=1000 {
+        big_with_nl.push_str(&format!("line-{i:04}-payload-0123456789\n"));
+    }
+    assert!(big_with_nl.len() > 20_000);
+    tools.write_file("big_nl.txt", &big_with_nl).await.unwrap();
+    let tail = tools.read_file_tail("big_nl.txt", 3).await.unwrap();
+    assert_eq!(
+        tail.content,
+        "line-0998-payload-0123456789\nline-0999-payload-0123456789\nline-1000-payload-0123456789\n"
+    );
+    assert!(tail.truncated);
+
+    let big_no_nl = big_with_nl.trim_end_matches('\n');
+    tools.write_file("big_no_nl.txt", big_no_nl).await.unwrap();
+    let tail = tools.read_file_tail("big_no_nl.txt", 3).await.unwrap();
+    assert_eq!(
+        tail.content,
+        "line-0998-payload-0123456789\nline-0999-payload-0123456789\nline-1000-payload-0123456789"
+    );
+    assert!(tail.truncated);
+}
+
+#[tokio::test]
+async fn test_list_files_no_gitignore_prunes_hidden_dirs_and_sorts() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = test_tools(temp_dir.path());
+
+    tools.write_file("z.txt", "z").await.unwrap();
+    tools.write_file("a.txt", "a").await.unwrap();
+    tools.write_file("m.txt", "m").await.unwrap();
+    tools.write_file(".hidden/secret.txt", "s").await.unwrap();
+    tools
+        .write_file(".git/HEAD", "ref: refs/heads/main\n")
+        .await
+        .unwrap();
+    tools.write_file(".env", "KEY=VAL").await.unwrap();
+
+    let files = tools
+        .list_files_recursive(
+            None,
+            Some(turboedit_tools::ListFilesOptions {
+                respect_gitignore: false,
+                include_hidden: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(files, vec!["a.txt", "m.txt", "z.txt"]);
+
+    // With include_hidden: true, hidden files/dirs are included and still sorted
+    let all_files = tools
+        .list_files_recursive(
+            None,
+            Some(turboedit_tools::ListFilesOptions {
+                respect_gitignore: false,
+                include_hidden: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(all_files.contains(&".git/HEAD".to_string()));
+    assert!(all_files.contains(&".hidden/secret.txt".to_string()));
+    assert!(all_files.contains(&".env".to_string()));
+    let mut sorted = all_files.clone();
+    sorted.sort_unstable();
+    assert_eq!(all_files, sorted);
+}
+
+#[tokio::test]
+async fn test_find_in_file_multi_match_and_find_in_files_sorted() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = test_tools(temp_dir.path());
+
+    let content = "foo bar foo\nsecond line\ncafé foo baz foo\n";
+    tools.write_file("multi.txt", content).await.unwrap();
+
+    let matches = tools.find_in_file("multi.txt", "foo").await.unwrap();
+    assert_eq!(matches.len(), 4);
+    assert_eq!((matches[0].line, matches[0].column), (1, 1));
+    assert_eq!((matches[1].line, matches[1].column), (1, 9));
+    // "café " is 5 Unicode scalar values (6 UTF-8 bytes)
+    assert_eq!((matches[2].line, matches[2].column), (3, 6));
+    assert_eq!((matches[3].line, matches[3].column), (3, 14));
+
+    // Multiline pattern should keep subsequent line/column counts accurate
+    let ml_matches = tools
+        .find_in_file("multi.txt", "foo\nsecond")
+        .await
+        .unwrap();
+    assert_eq!(ml_matches.len(), 1);
+    assert_eq!((ml_matches[0].line, ml_matches[0].column), (1, 9));
+
+    // Deterministic sorted ordering across files
+    for name in ["z.txt", "b.txt", "a.txt", "c.txt"] {
+        tools.write_file(name, "needle here").await.unwrap();
+    }
+    let results = tools
+        .find_in_files("needle", ".", Some("*.txt".to_string()), Some(1))
+        .await
+        .unwrap();
+    let paths: Vec<_> = results.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, vec!["a.txt", "b.txt", "c.txt", "z.txt"]);
+}
+
+#[tokio::test]
+async fn test_find_duplicates_size_prefilter_and_waste_sorting() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = test_tools(temp_dir.path());
+
+    // Unique sizes (must be ignored)
+    tools.write_file("uniq1.txt", "1").await.unwrap();
+    tools.write_file("uniq2.txt", "12").await.unwrap();
+
+    // Same size, different contents (size collision but not duplicates)
+    tools.write_file("coll1.txt", "aaaa").await.unwrap();
+    tools.write_file("coll2.txt", "bbbb").await.unwrap();
+
+    // Small duplicate group: 3 copies of 10 bytes -> 20 bytes wasted
+    let small = "s".repeat(10);
+    tools.write_file("s1.txt", &small).await.unwrap();
+    tools.write_file("s2.txt", &small).await.unwrap();
+    tools.write_file("s3.txt", &small).await.unwrap();
+
+    // Large duplicate group: 2 copies of 100 bytes -> 100 bytes wasted
+    let large = "L".repeat(100);
+    tools.write_file("l1.txt", &large).await.unwrap();
+    tools.write_file("l2.txt", &large).await.unwrap();
+
+    let result = tools.find_duplicates().await.unwrap();
+    assert_eq!(result.duplicate_groups.len(), 2);
+    assert_eq!(result.total_duplicates, 3);
+    assert_eq!(result.wasted_space_bytes, 120);
+
+    // Sorted by wasted bytes descending
+    assert_eq!(result.duplicate_groups[0].size_bytes, 100);
+    assert_eq!(result.duplicate_groups[0].files, vec!["l1.txt", "l2.txt"]);
+    assert_eq!(result.duplicate_groups[1].size_bytes, 10);
+    assert_eq!(
+        result.duplicate_groups[1].files,
+        vec!["s1.txt", "s2.txt", "s3.txt"]
+    );
+}
+
+#[tokio::test]
+async fn test_batch_edit_insert_lines_and_json_schema() {
+    let temp_dir = TempDir::new().unwrap();
+    let tools = test_tools(temp_dir.path());
+    tools.write_file("doc.txt", "line1\nline3\n").await.unwrap();
+
+    // JsonSchema generation works and advertises insert_lines
+    let schema = turbomcp::schemars::schema_for!(turboedit_tools::BatchEditOp);
+    let schema_json = serde_json::to_value(schema).unwrap();
+    assert!(schema_json.to_string().contains("insert_lines"));
+
+    // Dry-run insert_lines in batch_edit does not modify file
+    let dry = tools
+        .batch_edit(vec![turboedit_tools::BatchEditOp::InsertLines {
+            path: "doc.txt".into(),
+            line: 2,
+            content: "line2".into(),
+            expected_hash: None,
+            dry_run: true,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(dry.summary.succeeded, 1);
+    assert_eq!(dry.results[0].operation_type, "insert_lines");
+    assert!(
+        dry.results[0]
+            .edit_result
+            .as_ref()
+            .unwrap()
+            .diff_preview
+            .is_some()
+    );
+    assert_eq!(tools.read_file("doc.txt").await.unwrap(), "line1\nline3\n");
+
+    // Read-only resolver permits InsertLines with dry_run: true
+    let ro_resolver = turboedit_tools::RootResolver::single(temp_dir.path())
+        .with_access(turboedit_tools::AccessMode::ReadOnly);
+    let ro_tools = FileTools::ephemeral_with_resolver(ro_resolver);
+    let ro_dry = ro_tools
+        .batch_edit(vec![turboedit_tools::BatchEditOp::InsertLines {
+            path: "doc.txt".into(),
+            line: 2,
+            content: "line2".into(),
+            expected_hash: None,
+            dry_run: true,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(ro_dry.summary.succeeded, 1);
+
+    // Real insert_lines via JSON deserialization
+    let op: turboedit_tools::BatchEditOp = serde_json::from_value(serde_json::json!({
+        "type": "insert_lines",
+        "path": "doc.txt",
+        "line": 2,
+        "content": "line2",
+        "dry_run": false
+    }))
+    .unwrap();
+    let real = tools.batch_edit(vec![op]).await.unwrap();
+    assert_eq!(real.summary.succeeded, 1);
+    assert_eq!(
+        tools.read_file("doc.txt").await.unwrap(),
+        "line1\nline2\nline3\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_tree_handles_internal_directory_symlink_cycle() {
+    use std::os::unix::fs::symlink;
+
+    let temp_dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    tokio::fs::write(outside.path().join("secret.txt"), "nope")
+        .await
+        .unwrap();
+
+    tokio::fs::create_dir(temp_dir.path().join("sub"))
+        .await
+        .unwrap();
+    tokio::fs::write(temp_dir.path().join("sub/file.txt"), "hi")
+        .await
+        .unwrap();
+    // Cycle pointing back to parent root
+    symlink(temp_dir.path(), temp_dir.path().join("sub/loop")).unwrap();
+    // Escaping symlink pointing outside root
+    symlink(outside.path(), temp_dir.path().join("sub/escape")).unwrap();
+
+    let tools = test_tools(temp_dir.path());
+    let tree = tools.tree(".", Some(10)).await.unwrap();
+    let sub = tree
+        .children
+        .unwrap()
+        .into_iter()
+        .find(|n| n.name == "sub")
+        .unwrap();
+    let sub_children = sub.children.unwrap();
+    let names: Vec<_> = sub_children
+        .iter()
+        .map(|n| {
+            (
+                n.name.as_str(),
+                n.is_file,
+                n.children.as_ref().map(Vec::len),
+            )
+        })
+        .collect();
+    // file.txt is included; loop is present as empty dir without recursing; escape is omitted.
+    assert_eq!(
+        names,
+        vec![("file.txt", true, None), ("loop", false, Some(0))]
+    );
+}
+
+#[test]
+fn test_standard_response_error_code() {
+    let start = std::time::Instant::now();
+    let ok = turboedit_tools::response::StandardResponse::success("op", "data", start);
+    let ok_json = ok.to_json().unwrap();
+    assert!(ok_json.get("error_code").is_none());
+
+    let err = turboedit_tools::response::StandardResponse::error("op", "boom", start)
+        .with_error_code("HASH_MISMATCH");
+    let err_json = err.to_json().unwrap();
+    assert_eq!(err_json["error_code"], "HASH_MISMATCH");
+    assert_eq!(err_json["success"], false);
+}

@@ -21,6 +21,9 @@ pub struct StandardResponse<T: Serialize> {
     /// Error message if not successful
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Machine-readable error code if not successful
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     /// Non-fatal warnings or notes
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -42,6 +45,7 @@ impl<T: Serialize> StandardResponse<T> {
             count: None,
             took_ms: None,
             error: None,
+            error_code: None,
             warnings: vec![],
             next_steps: vec![],
             meta: serde_json::Map::new(),
@@ -57,6 +61,7 @@ impl<T: Serialize> StandardResponse<T> {
             count: None,
             took_ms: Some(start.elapsed().as_millis() as u64),
             error: None,
+            error_code: None,
             warnings: vec![],
             next_steps: vec![],
             meta: serde_json::Map::new(),
@@ -66,6 +71,12 @@ impl<T: Serialize> StandardResponse<T> {
     /// Set success flag
     pub fn with_success(mut self, success: bool) -> Self {
         self.success = success;
+        self
+    }
+
+    /// Set machine-readable error code
+    pub fn with_error_code(mut self, code: impl Into<String>) -> Self {
+        self.error_code = Some(code.into());
         self
     }
 
@@ -127,6 +138,7 @@ impl StandardResponse<serde_json::Value> {
             count: None,
             took_ms: Some(start.elapsed().as_millis() as u64),
             error: Some(error.to_string()),
+            error_code: None,
             warnings: vec![],
             next_steps: vec![],
             meta: serde_json::Map::new(),

@@ -125,16 +125,34 @@ impl Action {
     /// subcommand. For everything else it's the variant tag.
     pub fn key(&self) -> String {
         match self {
-            Self::Exec { command, .. } => Path::new(command)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(command)
-                .to_string(),
+            Self::Exec { command, .. } => normalize_exec_key(command, cfg!(windows)),
             Self::GitWrite { operation, .. } => format!("git:{}", operation),
             Self::BulkDelete { .. } => "bulk_delete".into(),
             Self::BulkMove { .. } => "bulk_move".into(),
             Self::Destructive { .. } => "destructive".into(),
         }
+    }
+}
+
+impl PolicyConfig {
+    /// Append additional allowed action keys, skipping duplicates.
+    pub fn with_extra_allow(mut self, keys: impl IntoIterator<Item = String>) -> Self {
+        for key in keys {
+            if !self.allowlist.contains(&key) {
+                self.allowlist.push(key);
+            }
+        }
+        self
+    }
+
+    /// Append additional denied action keys, skipping duplicates.
+    pub fn with_extra_deny(mut self, keys: impl IntoIterator<Item = String>) -> Self {
+        for key in keys {
+            if !self.denylist.contains(&key) {
+                self.denylist.push(key);
+            }
+        }
+        self
     }
 }
 
@@ -256,6 +274,30 @@ fn default_denylist() -> Vec<String> {
     .collect()
 }
 
+/// Normalize an executable command string into the key matched against
+/// allow/deny lists. When `strip_win_exts` is true (Windows), splits on both
+/// `/` and `\`, lowercases ASCII, and strips `.exe`, `.cmd`, `.bat`, `.com`.
+pub fn normalize_exec_key(command: &str, strip_win_exts: bool) -> String {
+    let base = if strip_win_exts {
+        command.rsplit(['/', '\\']).next().unwrap_or(command)
+    } else {
+        Path::new(command)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(command)
+    };
+    if !strip_win_exts {
+        return base.to_string();
+    }
+    let lower = base.to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stem) = lower.strip_suffix(ext) {
+            return stem.to_string();
+        }
+    }
+    lower
+}
+
 /// Engine that evaluates an [`Action`] against a [`PolicyConfig`] and, when
 /// configured, asks the connected MCP client for explicit user approval.
 #[derive(Debug, Clone)]
@@ -312,7 +354,10 @@ impl PolicyEngine {
 
         if config.denylist.iter().any(|d| d == &key) {
             return Ok(PermissionDecision::Deny(format!(
-                "`{}` is on the denylist; use a typed turboedit tool instead.                  Inspect the effective policy with health_check or get_policy.",
+                concat!(
+                    "`{}` is on the denylist; use a typed turboedit tool instead. ",
+                    "Inspect the effective policy with health_check or get_policy."
+                ),
                 key
             )));
         }
@@ -324,7 +369,11 @@ impl PolicyEngine {
         match config.default {
             DefaultPolicy::Allow => Ok(PermissionDecision::Allow),
             DefaultPolicy::Deny => Ok(PermissionDecision::Deny(format!(
-                "`{}` is not on the allowlist and the default policy is `deny`.                  Add it to the allowlist or change the default policy;                  inspect the effective policy with health_check or get_policy.",
+                concat!(
+                    "`{}` is not on the allowlist and the default policy is `deny`. ",
+                    "Add it to the allowlist or change the default policy; ",
+                    "inspect the effective policy with health_check or get_policy."
+                ),
                 key
             ))),
             DefaultPolicy::Elicit => self.elicit(ctx, action).await,
@@ -342,7 +391,13 @@ impl PolicyEngine {
     ) -> Result<PermissionDecision, McpError> {
         let Some(ctx) = ctx else {
             return Ok(PermissionDecision::Deny(format!(
-                "`{}` is not on the allowlist and this session cannot prompt for                  approval (the MCP client did not provide elicitation). Add `{}`                  to the policy allowlist, change the default policy, or restart                  the server with --auto-approve. Inspect the effective policy                  with health_check or get_policy.",
+                concat!(
+                    "`{}` is not on the allowlist and this session cannot prompt for ",
+                    "approval (the MCP client did not provide elicitation). Add `{}` ",
+                    "to the policy allowlist, change the default policy, or restart ",
+                    "the server with --auto-approve. Inspect the effective policy ",
+                    "with health_check or get_policy."
+                ),
                 action.key(),
                 action.key()
             )));
@@ -374,7 +429,12 @@ impl PolicyEngine {
                 Ok(result) => result,
                 Err(_) => {
                     return Ok(PermissionDecision::Deny(format!(
-                        "Permission request for `{}` timed out waiting for user                          approval. Add it to the policy allowlist, change the                          default policy, or restart with --auto-approve.                          Inspect the effective policy with health_check or get_policy.",
+                        concat!(
+                            "Permission request for `{}` timed out waiting for user ",
+                            "approval. Add it to the policy allowlist, change the ",
+                            "default policy, or restart with --auto-approve. ",
+                            "Inspect the effective policy with health_check or get_policy."
+                        ),
                         action.key()
                     )));
                 }
@@ -400,7 +460,12 @@ impl PolicyEngine {
             },
             Err(e) if e.is_input_required() => Err(e),
             Err(e) => Ok(PermissionDecision::Deny(format!(
-                "Permission request for `{}` failed: {}. The MCP client likely                  did not advertise the `elicitation` capability. Add `{}` to the                  policy allowlist, change the default policy, or restart with                  --auto-approve. Inspect the effective policy with health_check or get_policy.",
+                concat!(
+                    "Permission request for `{}` failed: {}. The MCP client likely ",
+                    "did not advertise the `elicitation` capability. Add `{}` to the ",
+                    "policy allowlist, change the default policy, or restart with ",
+                    "--auto-approve. Inspect the effective policy with health_check or get_policy."
+                ),
                 action.key(),
                 e,
                 action.key()
@@ -506,5 +571,117 @@ mod tests {
             args: vec![],
         };
         assert_eq!(a.key(), "git:commit");
+    }
+
+    #[test]
+    fn normalize_exec_key_handles_windows_and_unix() {
+        assert_eq!(normalize_exec_key("RM.EXE", true), "rm");
+        assert_eq!(
+            normalize_exec_key(r"C:\Windows\System32\RM.EXE", true),
+            "rm"
+        );
+        assert_eq!(normalize_exec_key("script.CMD", true), "script");
+        assert_eq!(normalize_exec_key("run.Bat", true), "run");
+        assert_eq!(normalize_exec_key("tool.COM", true), "tool");
+        assert_eq!(normalize_exec_key("/usr/bin/Cargo", false), "Cargo");
+        assert_eq!(normalize_exec_key("rm.exe", false), "rm.exe");
+    }
+
+    #[tokio::test]
+    async fn denial_messages_have_no_double_spaces() {
+        let engine = PolicyEngine::default();
+        let deny_list = engine
+            .check(
+                None,
+                &Action::Exec {
+                    command: "rm".into(),
+                    args: vec![],
+                    cwd: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!deny_list.deny_reason().unwrap().contains("  "));
+
+        let elicit_fallback = engine
+            .check(
+                None,
+                &Action::Exec {
+                    command: "unknown-tool".into(),
+                    args: vec![],
+                    cwd: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!elicit_fallback.deny_reason().unwrap().contains("  "));
+
+        let deny_default = PolicyEngine::new(PolicyConfig {
+            default: DefaultPolicy::Deny,
+            ..Default::default()
+        })
+        .check(
+            None,
+            &Action::Exec {
+                command: "unknown-tool".into(),
+                args: vec![],
+                cwd: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!deny_default.deny_reason().unwrap().contains("  "));
+    }
+
+    #[tokio::test]
+    async fn policy_config_builder_helpers_append_and_deduplicate() {
+        let cfg = PolicyConfig::default()
+            .with_extra_allow(vec!["cargo".into(), "just".into(), "just".into()])
+            .with_extra_deny(vec![
+                "rm".into(),
+                "custom-danger".into(),
+                "custom-danger".into(),
+            ]);
+
+        assert_eq!(cfg.allowlist.iter().filter(|k| *k == "cargo").count(), 1);
+        assert_eq!(cfg.allowlist.iter().filter(|k| *k == "just").count(), 1);
+        assert_eq!(cfg.denylist.iter().filter(|k| *k == "rm").count(), 1);
+        assert_eq!(
+            cfg.denylist
+                .iter()
+                .filter(|k| *k == "custom-danger")
+                .count(),
+            1
+        );
+
+        let engine = PolicyEngine::new(cfg);
+        assert!(
+            engine
+                .check(
+                    None,
+                    &Action::Exec {
+                        command: "just".into(),
+                        args: vec![],
+                        cwd: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .is_allowed()
+        );
+        assert!(
+            !engine
+                .check(
+                    None,
+                    &Action::Exec {
+                        command: "custom-danger".into(),
+                        args: vec![],
+                        cwd: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .is_allowed()
+        );
     }
 }

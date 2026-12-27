@@ -58,6 +58,9 @@ impl SnapshotStore {
             ))
         })?;
 
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
+            .map_err(|e| Error::Other(format!("Failed to configure SQLite pragmas: {}", e)))?;
+
         if wal_mode {
             conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
                 .map_err(|e| Error::Other(format!("Failed to enable WAL mode: {}", e)))?;
@@ -81,6 +84,8 @@ impl SnapshotStore {
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()
             .map_err(|e| Error::Other(format!("Failed to create in-memory database: {}", e)))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(|e| Error::Other(format!("Failed to enable foreign keys: {}", e)))?;
         Self::create_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(std::sync::Mutex::new(conn)),
@@ -193,10 +198,15 @@ impl SnapshotStore {
             .lock()
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         conn.execute(
-                "INSERT OR REPLACE INTO snapshots (file_path, hash, content, message, timestamp) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![file_path, hash, content, message, timestamp],
-            )
-            .map_err(|e| Error::Other(format!("Failed to save snapshot: {}", e)))?;
+            "INSERT INTO snapshots (file_path, hash, content, message, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(file_path, hash) DO UPDATE SET
+                 content = excluded.content,
+                 message = excluded.message,
+                 timestamp = excluded.timestamp",
+            params![file_path, hash, content, message, timestamp],
+        )
+        .map_err(|e| Error::Other(format!("Failed to save snapshot: {}", e)))?;
 
         Ok(hash)
     }
@@ -225,7 +235,11 @@ impl SnapshotStore {
             .lock()
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
         conn.execute(
-            "INSERT OR REPLACE INTO content_versions (file_path, hash, content, timestamp) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO content_versions (file_path, hash, content, timestamp)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(file_path, hash) DO UPDATE SET
+                 content = excluded.content,
+                 timestamp = excluded.timestamp",
             params![file_path, hash, content, timestamp],
         )
         .map_err(|e| Error::Other(format!("Failed to save content version: {}", e)))?;
@@ -274,8 +288,8 @@ impl SnapshotStore {
                 let hash: String = row.get(0)?;
                 let message: Option<String> = row.get(1)?;
                 let timestamp_secs: i64 = row.get(2)?;
-                let timestamp =
-                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(timestamp_secs as u64);
+                let timestamp = std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(u64::try_from(timestamp_secs).unwrap_or(0));
                 Ok(SnapshotInfo {
                     hash,
                     message,
@@ -561,37 +575,24 @@ impl SnapshotStore {
             .lock()
             .map_err(|e| Error::Other(format!("Lock error: {}", e)))?;
 
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT file_path FROM snapshots")
-            .map_err(|e| Error::Other(format!("Failed to prepare statement: {}", e)))?;
-        let file_paths: Vec<String> = stmt
-            .query_map([], |row| row.get(0))
-            .map_err(|e| Error::Other(format!("Failed to query file paths: {}", e)))?
-            .filter_map(|r| r.ok())
-            .collect();
-        drop(stmt);
-
-        let mut total_deleted = 0;
-
-        for file_path in file_paths {
-            let deleted = conn
-                .execute(
-                    "DELETE FROM snapshots
-                     WHERE file_path = ?1
-                       AND id NOT IN (
-                           SELECT id FROM snapshots WHERE file_path = ?1
-                           ORDER BY timestamp DESC, id DESC LIMIT ?2
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM workspace_snapshot_files AS workspace
-                           WHERE workspace.file_path = snapshots.file_path
-                             AND workspace.file_hash = snapshots.hash
-                       )",
-                    params![file_path, max_per_file as i64],
-                )
-                .map_err(|e| Error::Other(format!("Failed to purge excess snapshots: {}", e)))?;
-            total_deleted += deleted;
-        }
+        let total_deleted = conn
+            .execute(
+                "DELETE FROM snapshots
+                 WHERE id IN (
+                     SELECT id FROM (
+                         SELECT id, ROW_NUMBER() OVER (
+                             PARTITION BY file_path ORDER BY timestamp DESC, id DESC
+                         ) AS rank FROM snapshots
+                     ) WHERE rank > ?1
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM workspace_snapshot_files AS workspace
+                     WHERE workspace.file_path = snapshots.file_path
+                       AND workspace.file_hash = snapshots.hash
+                 )",
+                params![i64::try_from(max_per_file).unwrap_or(i64::MAX)],
+            )
+            .map_err(|e| Error::Other(format!("Failed to purge excess snapshots: {}", e)))?;
 
         debug!(
             "Purged {} excess snapshots (limit: {} per file)",
@@ -831,5 +832,132 @@ mod tests {
             .unwrap();
         assert_eq!(store.run_expiration_policy(1, 0, 0).unwrap(), 1);
         assert_eq!(store.get_snapshot("a", &hash).unwrap(), "pinned");
+    }
+
+    #[test]
+    fn purge_per_file_limit_preserves_workspace_references_across_files() {
+        let store = SnapshotStore::in_memory().unwrap();
+        let h_a1 = store.save_snapshot("a.txt", "a1", Some("first")).unwrap();
+        let h_a2 = store.save_snapshot("a.txt", "a2", Some("second")).unwrap();
+        let h_a3 = store.save_snapshot("a.txt", "a3", Some("third")).unwrap();
+
+        let h_b1 = store.save_snapshot("b.txt", "b1", Some("first")).unwrap();
+        let h_b2 = store.save_snapshot("b.txt", "b2", Some("second")).unwrap();
+        let h_b3 = store.save_snapshot("b.txt", "b3", Some("third")).unwrap();
+
+        // Pin oldest snapshot of a.txt in a workspace snapshot.
+        store
+            .save_workspace_snapshot("ws-1", "pin a1", &[("a.txt".into(), h_a1.clone())])
+            .unwrap();
+
+        // Keep newest 1 per file:
+        // - a.txt: keeps a3 (rank 1) and a1 (workspace-pinned); purges a2 (rank 2).
+        // - b.txt: keeps b3 (rank 1); purges b1 and b2.
+        let deleted = store.purge_per_file_limit(1).unwrap();
+        assert_eq!(deleted, 3);
+
+        assert_eq!(store.get_snapshot("a.txt", &h_a1).unwrap(), "a1");
+        assert!(matches!(
+            store.get_snapshot("a.txt", &h_a2),
+            Err(Error::SnapshotNotFound(_))
+        ));
+        assert_eq!(store.get_snapshot("a.txt", &h_a3).unwrap(), "a3");
+
+        assert!(matches!(
+            store.get_snapshot("b.txt", &h_b1),
+            Err(Error::SnapshotNotFound(_))
+        ));
+        assert!(matches!(
+            store.get_snapshot("b.txt", &h_b2),
+            Err(Error::SnapshotNotFound(_))
+        ));
+        assert_eq!(store.get_snapshot("b.txt", &h_b3).unwrap(), "b3");
+    }
+
+    #[test]
+    fn on_conflict_updates_in_place_and_negative_timestamp_clamps() {
+        let store = SnapshotStore::in_memory().unwrap();
+        let hash = store.save_snapshot("f.txt", "same", Some("m1")).unwrap();
+        let first_id: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM snapshots WHERE file_path = 'f.txt' AND hash = ?1",
+                [&hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        store.save_snapshot("f.txt", "same", Some("m2")).unwrap();
+        let (second_id, message): (i64, String) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, message FROM snapshots WHERE file_path = 'f.txt' AND hash = ?1",
+                [&hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(first_id, second_id);
+        assert_eq!(message, "m2");
+
+        // Negative timestamp should clamp to UNIX_EPOCH instead of wrapping to year 2554.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE snapshots SET timestamp = -42", [])
+            .unwrap();
+        let list = store.list_snapshots("f.txt").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].timestamp, std::time::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn foreign_keys_and_busy_timeout_are_enabled() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("snapshots.db");
+        let store1 = SnapshotStore::new(&db_path, true).unwrap();
+        let store2 = SnapshotStore::new(&db_path, true).unwrap();
+
+        {
+            let conn = store1.conn.lock().unwrap();
+            let timeout: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(timeout, 5000);
+            let fk: i64 = conn
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(fk, 1);
+            // Violating FK must fail.
+            let fk_err = conn.execute(
+                "INSERT INTO workspace_snapshot_files (workspace_hash, file_path, file_hash)
+                 VALUES ('missing-ws', 'a.txt', 'h1')",
+                [],
+            );
+            assert!(fk_err.is_err());
+        }
+
+        // Concurrent multi-connection writes should succeed via WAL + busy_timeout.
+        let s1 = store1.clone();
+        let s2 = store2.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..25 {
+                s1.save_snapshot("shared.txt", &format!("v1-{i}"), None)
+                    .unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0..25 {
+                s2.save_snapshot("shared.txt", &format!("v2-{i}"), None)
+                    .unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(store1.snapshot_count().unwrap(), 50);
     }
 }

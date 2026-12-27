@@ -220,11 +220,15 @@ impl Default for TurboEditServer {
     }
 }
 
-#[turbomcp::server(name = "turboedit", version = "0.5.0")]
+#[turbomcp::server(name = "turboedit", version = env!("CARGO_PKG_VERSION"))]
 #[allow(non_snake_case)]
 impl TurboEditServer {
     /// Read file contents
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Read the complete contents of a file, plus its SHA-256 hash (pass it as expected_hash when editing to prevent conflicting writes). For large files, prefer a line range, head, or tail to avoid loading the whole file."
     )]
     async fn turboedit__read_file(&self, path: String) -> ToolResult {
@@ -234,6 +238,10 @@ impl TurboEditServer {
 
     /// Write file contents
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = true,
+        open_world = false,
         description = "Write or overwrite file contents (creates parent directories as needed). Set dry_run=true to preview a unified diff against the current content without writing. When overwriting an existing file, the previous content is saved to the snapshot store and its snapshot_hash is returned so rollback can undo the change."
     )]
     async fn turboedit__write_file(
@@ -252,6 +260,10 @@ impl TurboEditServer {
 
     /// Edit file using SEARCH/REPLACE blocks
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "Apply targeted edits using SEARCH/REPLACE blocks (safer than full overwrite). `edits` must contain one or more blocks in this exact form:\n<<<<<<< SEARCH\nold text\n=======\nnew text\n>>>>>>> REPLACE\nMultiple blocks are applied in order. The SEARCH text must match uniquely; include surrounding context if it is ambiguous. Set dry_run=true to preview a unified diff without writing. Optional expected_hash (from a read or write) makes the edit fail if the file changed since you read it."
     )]
     async fn turboedit__edit_file(
@@ -271,6 +283,10 @@ impl TurboEditServer {
 
     /// Insert text before a 1-indexed line
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "Insert text before a 1-indexed line in a file (line_count + 1 appends at end of file). Preserves the file's line endings. Use dry_run=true to preview the unified diff, and expected_hash to fail if the file changed since you read it."
     )]
     async fn turboedit__insert_lines(
@@ -290,56 +306,104 @@ impl TurboEditServer {
     }
 
     /// Delete file
-    #[tool(description = "Permanently delete a file (idempotent - succeeds if file doesn't exist)")]
+    #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = true,
+        open_world = false,
+        description = "Permanently delete a file (idempotent - succeeds if file doesn't exist)"
+    )]
     async fn turboedit__delete_file(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.delete_file(path).await)
     }
 
     /// Move or rename file
-    #[tool(description = "Move or rename a file (creates parent directories as needed)")]
+    #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
+        description = "Move or rename a file (creates parent directories as needed)"
+    )]
     async fn turboedit__move_file(&self, from: String, to: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.move_file(from, to).await)
     }
 
     /// Copy file
-    #[tool(description = "Copy a file to a new location (creates parent directories as needed)")]
+    #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = true,
+        open_world = false,
+        description = "Copy a file to a new location (creates parent directories as needed)"
+    )]
     async fn turboedit__copy_file(&self, from: String, to: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.copy_file(from, to).await)
     }
 
     /// List directory contents
-    #[tool(description = "List all files and directories in a directory")]
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "List all files and directories in a directory"
+    )]
     async fn turboedit__list_directory(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.list_directory(path).await)
     }
 
     /// Create directory
-    #[tool(description = "Create a directory (creates parent directories as needed)")]
+    #[tool(
+        read_only = false,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "Create a directory (creates parent directories as needed)"
+    )]
     async fn turboedit__create_directory(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.create_directory(path).await)
     }
 
     /// Check if path exists
-    #[tool(description = "Check if a file or directory exists")]
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "Check if a file or directory exists"
+    )]
     async fn turboedit__exists(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.exists(path).await)
     }
 
     /// Check if path is a file
-    #[tool(description = "Check if a path is a file (not a directory)")]
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "Check if a path is a file (not a directory)"
+    )]
     async fn turboedit__is_file(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.is_file(path).await)
     }
 
     /// Check if path is a directory
-    #[tool(description = "Check if a path is a directory (not a file)")]
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "Check if a path is a directory (not a file)"
+    )]
     async fn turboedit__is_directory(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.is_directory(path).await)
@@ -348,7 +412,13 @@ impl TurboEditServer {
     // ==================== History Management Tools ====================
 
     /// Create a snapshot of file for rollback
-    #[tool(description = "Create a snapshot of current file state for rollback capability")]
+    #[tool(
+        read_only = false,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "Create a snapshot of current file state for rollback capability"
+    )]
     async fn turboedit__snapshot(&self, path: String, message: Option<String>) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.snapshot(path, message).await)
@@ -356,6 +426,10 @@ impl TurboEditServer {
 
     /// Rollback file to a previous snapshot
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = true,
+        open_world = false,
         description = "Restore this path using its full snapshot hash or retained mutation hash (old_hash/new_hash)"
     )]
     async fn turboedit__rollback(&self, path: String, hash: String) -> ToolResult {
@@ -364,14 +438,26 @@ impl TurboEditServer {
     }
 
     /// List all snapshots for a file
-    #[tool(description = "List all available snapshots for a file")]
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "List all available snapshots for a file"
+    )]
     async fn turboedit__list_snapshots(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.list_snapshots(path).await)
     }
 
     /// Clear history for a file
-    #[tool(description = "Clear file history except snapshots referenced by workspace manifests")]
+    #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = true,
+        open_world = false,
+        description = "Clear file history except snapshots referenced by workspace manifests"
+    )]
     async fn turboedit__clear_history(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.clear_history(path).await)
@@ -381,6 +467,10 @@ impl TurboEditServer {
 
     /// Search for pattern in file using SIMD-accelerated stringzilla
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Search for a pattern in a file with SIMD acceleration. Returns all matches with line numbers and context"
     )]
     async fn turboedit__find_in_file(&self, path: String, pattern: String) -> ToolResult {
@@ -389,7 +479,13 @@ impl TurboEditServer {
     }
 
     /// Generate unified diff between two files
-    #[tool(description = "Generate a unified diff showing differences between two files")]
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "Generate a unified diff showing differences between two files"
+    )]
     async fn turboedit__diff_files(&self, path1: String, path2: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.diff_files(path1, path2).await)
@@ -397,6 +493,10 @@ impl TurboEditServer {
 
     /// Generate diff between two snapshot versions
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Compare two versions of the same path using full snapshot hashes or retained mutation hashes (old_hash/new_hash)"
     )]
     async fn turboedit__diff_versions(
@@ -410,14 +510,26 @@ impl TurboEditServer {
     }
 
     /// Get file statistics and metadata
-    #[tool(description = "Get file statistics including size, timestamps, and permissions")]
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "Get file statistics including size, timestamps, and permissions"
+    )]
     async fn turboedit__file_stats(&self, path: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.file_stats(path).await)
     }
 
     /// Get directory tree structure
-    #[tool(description = "Generate a tree view of directory structure up to specified depth")]
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "Generate a tree view of directory structure up to specified depth"
+    )]
     async fn turboedit__tree(&self, path: String, max_depth: Option<usize>) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.tree(path, max_depth).await)
@@ -427,6 +539,10 @@ impl TurboEditServer {
 
     /// Batch read multiple files at once
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Read multiple files in a single operation. Returns results for all files with success/failure status"
     )]
     async fn turboedit__batch_read(&self, paths: Vec<String>) -> ToolResult {
@@ -436,6 +552,10 @@ impl TurboEditServer {
 
     /// Batch edit/write/delete operations
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "Perform multiple edit/write/delete operations in a single batch. Returns per-operation success/failure details"
     )]
     async fn turboedit__batch_edit(&self, operations: Vec<serde_json::Value>) -> ToolResult {
@@ -458,6 +578,10 @@ impl TurboEditServer {
 
     /// Create a patch from new content
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Create a unified diff patch comparing the current file with proposed content"
     )]
     async fn turboedit__create_patch(&self, path: String, new_content: String) -> ToolResult {
@@ -466,7 +590,13 @@ impl TurboEditServer {
     }
 
     /// Apply a patch to a file
-    #[tool(description = "Apply a unified diff patch to a file")]
+    #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
+        description = "Apply a unified diff patch to a file"
+    )]
     async fn turboedit__apply_patch(&self, path: String, patch: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.apply_patch(path, patch).await)
@@ -476,6 +606,10 @@ impl TurboEditServer {
 
     /// 3-way merge for concurrent edits
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "Perform 3-way merge using reconcile-text to handle concurrent edits. Use a full snapshot or retained mutation hash from this same path as base_hash. Review the reconciled text for semantic conflicts."
     )]
     async fn turboedit__merge_file(
@@ -490,6 +624,10 @@ impl TurboEditServer {
 
     /// Search across multiple files in a directory
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Search for pattern across multiple files with SIMD acceleration. Supports glob patterns and depth limits"
     )]
     async fn turboedit__find_in_files(
@@ -511,6 +649,10 @@ impl TurboEditServer {
 
     /// Get information about the working directory
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Get information about the current working directory including path, permissions, and accessibility"
     )]
     async fn turboedit__get_working_directory(&self) -> ToolResult {
@@ -520,6 +662,10 @@ impl TurboEditServer {
 
     /// List configured filesystem roots.
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "List named filesystem roots. Use @name/path to address files in a non-default root"
     )]
     async fn turboedit__list_roots(&self) -> ToolResult {
@@ -534,6 +680,10 @@ impl TurboEditServer {
 
     /// Ask the user to add a folder as a runtime root.
     #[tool(
+        read_only = false,
+        destructive = false,
+        idempotent = false,
+        open_world = false,
         description = "Request a new filesystem root. Requires --allow-runtime-roots and interactive user approval via MCP elicitation. The absolute path may be omitted to let the user enter it"
     )]
     async fn turboedit__add_root(
@@ -553,6 +703,10 @@ impl TurboEditServer {
 
     /// List all files recursively with filtering
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Recursively list files under a selected root with optional filtering by pattern, file type, and depth. Respects .gitignore by default. root accepts a configured root name, `.`, or an absolute path inside a configured root. options accepts {max_depth, include_hidden, respect_gitignore, file_types, exclude, min_size_bytes, max_size_bytes, offset, limit} or a JSON-encoded object string."
     )]
     async fn turboedit__list_files_recursive(
@@ -572,6 +726,10 @@ impl TurboEditServer {
 
     /// Find and replace text across multiple files
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "Search and replace text across multiple files. options accepts {paths, case_sensitive, whole_word, regex, dry_run, max_files} or a JSON-encoded object string. Set options.dry_run=true to preview matches without writing. root accepts a configured root name, `.`, or an absolute path inside a configured root."
     )]
     async fn turboedit__find_and_replace(
@@ -592,6 +750,10 @@ impl TurboEditServer {
 
     /// Create a workspace-wide snapshot
     #[tool(
+        read_only = false,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Create a snapshot of all files in the workspace (or filtered subset). Useful for creating save points before major refactoring"
     )]
     async fn turboedit__create_workspace_snapshot(
@@ -605,7 +767,11 @@ impl TurboEditServer {
 
     /// Restore a workspace snapshot
     #[tool(
-        description = "Restore all files from a workspace snapshot (currently simplified - use individual file rollback)"
+        read_only = false,
+        destructive = true,
+        idempotent = true,
+        open_world = false,
+        description = "Restore all files from a workspace snapshot using per-file best-effort rollback. Returns restored_files, per-file errors, success (true when no errors occurred), and workspace_hash."
     )]
     async fn turboedit__restore_workspace_snapshot(&self, workspace_hash: String) -> ToolResult {
         let tools = self.mcp_tools.read().await;
@@ -613,7 +779,13 @@ impl TurboEditServer {
     }
 
     /// List all workspace snapshots
-    #[tool(description = "List all workspace snapshots with metadata")]
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "List all workspace snapshots with metadata"
+    )]
     async fn turboedit__list_workspace_snapshots(&self) -> ToolResult {
         let tools = self.mcp_tools.read().await;
         protocol_to_mcp(tools.list_workspace_snapshots().await)
@@ -621,6 +793,10 @@ impl TurboEditServer {
 
     /// Get a value from a JSON file using JSONPath
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Query a JSON file using JSONPath syntax (e.g., '$.package.version'). Returns the matching value(s)"
     )]
     async fn turboedit__json_get(&self, path: String, json_path: String) -> ToolResult {
@@ -630,6 +806,10 @@ impl TurboEditServer {
 
     /// Set a value in a JSON file using a dot/bracket path.
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = true,
+        open_world = false,
         description = "Set a value using a dot/bracket path (for example $.server.port or $.items[0].name). Creates intermediate objects/arrays and rewrites canonical pretty JSON"
     )]
     async fn turboedit__json_set(
@@ -646,6 +826,10 @@ impl TurboEditServer {
 
     /// Bulk move files matching a pattern
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "Move multiple files matching a glob pattern to a destination directory. Preview first. Either dry_run=true or options.dry_run=true prevents mutation. root accepts a configured name, `.`, or an absolute directory within a configured root. options accepts {dry_run, max_files, create_snapshots} or a JSON-encoded object string."
     )]
     async fn turboedit__bulk_move(
@@ -671,6 +855,10 @@ impl TurboEditServer {
 
     /// Bulk delete files matching a pattern
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = true,
+        open_world = false,
         description = "Delete multiple files matching a glob pattern. Preview first. Either dry_run=true or options.dry_run=true prevents mutation. root accepts a configured name, `.`, or an absolute directory within a configured root. options accepts {dry_run, max_files, create_snapshots} or a JSON-encoded object string."
     )]
     async fn turboedit__bulk_delete(
@@ -695,6 +883,10 @@ impl TurboEditServer {
 
     /// Find large files over a size threshold
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Find all files larger than a specified size threshold. Returns files sorted by size (largest first) with human-readable formatting. root accepts a configured root name, `.`, or an absolute path inside a configured root."
     )]
     async fn turboedit__find_large_files(
@@ -712,6 +904,10 @@ impl TurboEditServer {
 
     /// Find duplicate files based on content hash
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Find all duplicate files in the workspace using BLAKE3 content hashing. Returns groups of duplicates sorted by wasted space. root accepts a configured root name, `.`, or an absolute path inside a configured root."
     )]
     async fn turboedit__find_duplicates(&self, root: Option<String>) -> ToolResult {
@@ -721,6 +917,10 @@ impl TurboEditServer {
 
     /// Semantic search in code using tree-sitter
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Analyze code file to identify semantic blocks like functions, classes, and structs using tree-sitter. Supports Rust, Python, JS/TS, Go, C#, C++, and Java"
     )]
     async fn turboedit__semantic_search(&self, path: String) -> ToolResult {
@@ -730,6 +930,10 @@ impl TurboEditServer {
 
     /// Merge JSON updates into a file
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = true,
+        open_world = false,
         description = "Apply an RFC 7396 JSON Merge Patch to a file. updates may be an object/array or a JSON-encoded object/array string. Objects merge recursively, arrays replace, and null removes a key; scalar updates are rejected."
     )]
     async fn turboedit__json_merge(&self, path: String, updates: serde_json::Value) -> ToolResult {
@@ -739,6 +943,10 @@ impl TurboEditServer {
 
     /// Get git status for the working directory
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Get git repository status including current branch and file changes. Includes staged and unstaged changes. For Git tools, root accepts a configured name, `.`, or an absolute directory inside a configured root."
     )]
     async fn turboedit__git_status(&self, root: Option<String>) -> ToolResult {
@@ -752,6 +960,10 @@ impl TurboEditServer {
     /// local build and inspection tools auto-allow, denylisted commands fail
     /// closed, everything else asks the user via MCP elicitation.
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = true,
         description = "Execute a process and capture stdout/stderr. `command` is the executable only (e.g. \"go\"); `argv` is appended directly to it — do NOT repeat the command name in argv. Example: command=\"go\", argv=[\"test\", \"./...\"] runs `go test ./...`. Use options.cwd to select a directory. `options` is an object with optional keys: cwd (string), env (object of string→string), stdin (string), timeout_secs (integer, default 300, max 600), output_cap_bytes (integer, default 1048576, max 10485760). A JSON-encoded string is also accepted for clients that stringify object arguments. Common build/inspection binaries are auto-approved; other commands need user approval. Call health_check to see the effective allowlist/denylist, default policy, and auto_approve setting."
     )]
     async fn turboedit__exec(
@@ -772,6 +984,10 @@ impl TurboEditServer {
 
     /// Locate a binary on PATH. Read-only — never prompts.
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Locate a binary on PATH. Returns its absolute path or `found: false`. Read-only, no permission prompt."
     )]
     async fn turboedit__which(&self, command: String) -> ToolResult {
@@ -781,6 +997,10 @@ impl TurboEditServer {
 
     /// Snapshot of host OS, shell, PATH, and detected toolchain versions.
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Report OS, architecture, shell, PATH entries, and detected toolchain versions (rustc/cargo/node/python/go/git/docker). Read-only, no permission prompt. Useful at session start to know what's available."
     )]
     async fn turboedit__env_info(&self) -> ToolResult {
@@ -792,6 +1012,10 @@ impl TurboEditServer {
 
     /// Read a 1-indexed inclusive line range. Memory-efficient.
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Read lines [start_line, end_line] (1-indexed, inclusive) from a file without loading the rest. Use for files too large to read whole."
     )]
     async fn turboedit__read_lines(
@@ -806,6 +1030,10 @@ impl TurboEditServer {
 
     /// First N lines of a file.
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Read the first N lines of a file. Memory-efficient — streams from start."
     )]
     async fn turboedit__head(&self, path: String, lines: usize) -> ToolResult {
@@ -815,6 +1043,10 @@ impl TurboEditServer {
 
     /// Last N lines of a file (efficient — seeks from end).
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Read the last N lines of a file. Memory-efficient — seeks from end. Use for log tails."
     )]
     async fn turboedit__tail(&self, path: String, lines: usize) -> ToolResult {
@@ -824,6 +1056,10 @@ impl TurboEditServer {
 
     /// Read a byte range from a file.
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Read a byte range [start, end) from a file. `end` defaults to file size. Returns the slice as UTF-8 (lossy at boundaries)."
     )]
     async fn turboedit__read_range(
@@ -840,6 +1076,10 @@ impl TurboEditServer {
 
     /// Generate a unified diff. Read-only.
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Generate `git diff`. Options: paths (limit to specific files), staged (true for `--staged`), base (ref or branch range such as main..feature), context (lines of context). Read-only — no permission prompt."
     )]
     async fn turboedit__git_diff(
@@ -854,6 +1094,10 @@ impl TurboEditServer {
 
     /// `git log` — recent commits.
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Recent commits via `git log`. Returns hash, short_hash, author, ISO date, subject. Read-only."
     )]
     async fn turboedit__git_log(
@@ -868,6 +1112,10 @@ impl TurboEditServer {
 
     /// `git show REF` — show a specific commit / object.
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "`git show REF` — full commit message + diff for a single revision. Read-only."
     )]
     async fn turboedit__git_show(&self, reference: String, root: Option<String>) -> ToolResult {
@@ -876,7 +1124,13 @@ impl TurboEditServer {
     }
 
     /// List local & remote branches.
-    #[tool(description = "List all local & remote branches with current-marker. Read-only.")]
+    #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
+        description = "List all local & remote branches with current-marker. Read-only."
+    )]
     async fn turboedit__git_branch_list(&self, root: Option<String>) -> ToolResult {
         let tools = self.tools_for_root(root.as_deref()).await?;
         protocol_to_mcp(tools.git_branch_list().await)
@@ -884,6 +1138,10 @@ impl TurboEditServer {
 
     /// `git blame` — line attribution for a file.
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "`git blame` for a path. Optional `line` restricts output to a single line. Read-only."
     )]
     async fn turboedit__git_blame(
@@ -900,6 +1158,10 @@ impl TurboEditServer {
 
     /// `git add` — stage paths.
     #[tool(
+        read_only = false,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "`git add PATHS` — stage files. Routes through the permission policy as a GitWrite action."
     )]
     async fn turboedit__git_add(
@@ -914,6 +1176,10 @@ impl TurboEditServer {
 
     /// `git commit -m MESSAGE`. Honors hooks unless options.no_verify=true.
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "`git commit` with message. Options: message (required), all (commit -a), amend, no_verify. Policy-gated. NEVER pass no_verify=true unless the operator explicitly asked."
     )]
     async fn turboedit__git_commit(
@@ -929,6 +1195,10 @@ impl TurboEditServer {
 
     /// `git checkout TARGET` (with optional `-b` create).
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "Switch branches / files. With create=true, creates a new branch (`git checkout -b TARGET`). Policy-gated."
     )]
     async fn turboedit__git_checkout(
@@ -948,6 +1218,10 @@ impl TurboEditServer {
 
     /// `git reset` — soft / mixed / hard, optionally path-scoped.
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "`git reset`. Options: target (default HEAD), mode (soft|mixed|hard), paths (path-scoped reset). Hard resets DESTROY working-tree changes — always policy-gated."
     )]
     async fn turboedit__git_reset(
@@ -967,6 +1241,10 @@ impl TurboEditServer {
 
     /// Create a branch.
     #[tool(
+        read_only = false,
+        destructive = false,
+        idempotent = false,
+        open_world = false,
         description = "Create a branch (`git branch NAME [START_POINT]`). Policy-gated. Does NOT switch — pair with git_checkout if you want that."
     )]
     async fn turboedit__git_branch_create(
@@ -982,6 +1260,10 @@ impl TurboEditServer {
 
     /// Delete a branch.
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "Delete a branch. With force=true uses `-D` (force delete unmerged). Policy-gated."
     )]
     async fn turboedit__git_branch_delete(
@@ -1001,6 +1283,10 @@ impl TurboEditServer {
 
     /// `git stash` — push/pop/apply/drop/list.
     #[tool(
+        read_only = false,
+        destructive = true,
+        idempotent = false,
+        open_world = false,
         description = "`git stash` operations. Options: action (push|pop|apply|drop|list), message (push only), include_untracked (push only). All except list are policy-gated."
     )]
     async fn turboedit__git_stash(
@@ -1018,6 +1304,10 @@ impl TurboEditServer {
 
     /// Effective permission policy
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Get the effective permission policy before running commands: allowlist, denylist, default policy, and auto_approve."
     )]
     async fn turboedit__get_policy(&self) -> ToolResult {
@@ -1027,6 +1317,10 @@ impl TurboEditServer {
 
     /// Health check endpoint
     #[tool(
+        read_only = true,
+        destructive = false,
+        idempotent = true,
+        open_world = false,
         description = "Get server health status, configuration, and capabilities. Use for monitoring and diagnostics"
     )]
     async fn turboedit__health_check(&self) -> ToolResult {
@@ -1120,5 +1414,34 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn server_info_version_matches_cargo_pkg_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TurboEditServer::ephemeral(dir.path());
+        assert_eq!(server.server_info().version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[tokio::test]
+    async fn all_tools_declare_explicit_annotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TurboEditServer::ephemeral(dir.path());
+        let ctx = ListToolsContext::new(RequestContext::default());
+        let listed = server
+            .list_tools(&ctx, neutral::ListParams::new())
+            .await
+            .unwrap();
+        assert_eq!(listed.tools.len(), 65);
+        for tool in listed.tools {
+            let ann = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing annotations on {}", tool.name));
+            assert!(ann.read_only_hint.is_some(), "{}", tool.name);
+            assert!(ann.destructive_hint.is_some(), "{}", tool.name);
+            assert!(ann.idempotent_hint.is_some(), "{}", tool.name);
+            assert!(ann.open_world_hint.is_some(), "{}", tool.name);
+        }
     }
 }

@@ -44,6 +44,8 @@ pub enum McpCommand {
 pub enum Client {
     Json,
     Codex,
+    Vscode,
+    ClaudeCode,
 }
 
 pub fn parse_access(value: &str) -> Result<AccessMode, String> {
@@ -66,7 +68,7 @@ struct Profile {
 fn profile_path(name: &str) -> Result<PathBuf> {
     ensure!(
         (1..=64).contains(&name.len())
-            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && (name.as_bytes()[0].is_ascii_lowercase() || name.as_bytes()[0].is_ascii_digit())
             && name
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_')),
@@ -176,6 +178,18 @@ pub fn manage(cmd: &ProfileCommand, access: Option<AccessMode>) -> Result<Value>
     }
 }
 
+fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':' | b'=')
+        })
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\"'\"'"))
+    }
+}
+
 pub fn mcp(McpCommand::Config { names, client }: &McpCommand) -> Result<String> {
     let exe = env::current_exe()?;
     let command = exe.to_str().context("Executable path must be UTF-8")?;
@@ -188,6 +202,7 @@ pub fn mcp(McpCommand::Config { names, client }: &McpCommand) -> Result<String> 
         .transpose()?;
     let mut servers = serde_json::Map::new();
     let mut toml = String::new();
+    let mut lines = Vec::new();
     let mut seen = BTreeSet::new();
     for name in names {
         ensure!(seen.insert(name), "Duplicate profile {name}");
@@ -197,6 +212,13 @@ pub fn mcp(McpCommand::Config { names, client }: &McpCommand) -> Result<String> 
         match client {
             Client::Json => {
                 let mut entry = json!({"command":command, "args":args});
+                if let Some(dir) = &config_dir {
+                    entry["env"] = json!({"TURBOEDIT_CONFIG_DIR": dir});
+                }
+                servers.insert(id, entry);
+            }
+            Client::Vscode => {
+                let mut entry = json!({"type": "stdio", "command": command, "args": args});
                 if let Some(dir) = &config_dir {
                     entry["env"] = json!({"TURBOEDIT_CONFIG_DIR": dir});
                 }
@@ -214,12 +236,34 @@ pub fn mcp(McpCommand::Config { names, client }: &McpCommand) -> Result<String> 
                 }
                 toml.push('\n');
             }
+            Client::ClaudeCode => {
+                let mut parts = vec![
+                    "claude".to_string(),
+                    "mcp".to_string(),
+                    "add".to_string(),
+                    "--transport".to_string(),
+                    "stdio".to_string(),
+                    id,
+                ];
+                if let Some(dir) = &config_dir {
+                    parts.push("-e".to_string());
+                    parts.push(shell_quote(&format!("TURBOEDIT_CONFIG_DIR={dir}")));
+                }
+                parts.push("--".to_string());
+                parts.push(shell_quote(command));
+                for arg in args {
+                    parts.push(shell_quote(arg));
+                }
+                lines.push(parts.join(" "));
+            }
         }
     }
     match client {
         Client::Json => Ok(serde_json::to_string_pretty(
             &json!({"mcpServers":servers}),
         )?),
+        Client::Vscode => Ok(serde_json::to_string_pretty(&json!({"servers": servers}))?),
         Client::Codex => Ok(toml.trim_end().replace('\u{7f}', "\\u007f")),
+        Client::ClaudeCode => Ok(lines.join("\n")),
     }
 }

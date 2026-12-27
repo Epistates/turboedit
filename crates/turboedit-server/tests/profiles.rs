@@ -65,6 +65,44 @@ fn saved_projects_and_stdio_configuration() {
     assert!(text.contains("[mcp_servers.turboedit-docs]"));
     assert!(text.contains("[mcp_servers.turboedit-api]"));
     assert!(text.contains(&format!("args = {}", docs["args"])));
+
+    let vscode = success(dir, &["mcp", "config", "docs", "api", "--client", "vscode"]);
+    assert!(vscode.get("mcpServers").is_none());
+    let vscode_docs = &vscode["servers"]["turboedit-docs"];
+    assert_eq!(vscode_docs["type"], "stdio");
+    assert_eq!(vscode_docs["command"], docs["command"]);
+    assert_eq!(vscode_docs["args"], docs["args"]);
+    assert_eq!(
+        vscode_docs["env"]["TURBOEDIT_CONFIG_DIR"],
+        json!(dir.join("config"))
+    );
+    assert_eq!(vscode["servers"]["turboedit-api"]["type"], "stdio");
+
+    let claude = cli(dir)
+        .env("TURBOEDIT_CONFIG_DIR", dir.join("config dir"))
+        .args(["profile", "create", "spaced", "docs folder"])
+        .output()
+        .unwrap();
+    assert!(claude.status.success(), "{claude:?}");
+    let claude_out = cli(dir)
+        .env("TURBOEDIT_CONFIG_DIR", dir.join("config dir"))
+        .args(["mcp", "config", "spaced", "--client", "claude-code"])
+        .output()
+        .unwrap();
+    assert!(claude_out.status.success(), "{claude_out:?}");
+    let claude_text = String::from_utf8(claude_out.stdout).unwrap();
+    let line = claude_text.trim();
+    assert!(line.starts_with("claude mcp add --transport stdio turboedit-spaced "));
+    let expected_env = format!(
+        "'TURBOEDIT_CONFIG_DIR={}'",
+        dir.join("config dir").display()
+    );
+    assert!(
+        line.contains(&expected_env),
+        "expected quoted env {expected_env} in {line}"
+    );
+    assert!(line.contains(" -- "));
+    assert!(line.ends_with("serve --transport stdio --profile spaced"));
     assert!(!dir.join("api/.turboedit").exists());
 
     success(
@@ -137,6 +175,7 @@ fn invalid_profiles_and_overrides_fail_closed() {
     success(dir, &["profile", "create", "docs", "project"]);
     for args in [
         &["profile", "create", "../escape", "project"][..],
+        &["profile", "create", "Upper", "project"],
         &[
             "profile",
             "create",
@@ -403,4 +442,225 @@ fn default_paths_and_read_only_sessions() {
     assert!(!dir.join(".turboedit/profiles/db").exists());
     invoke(&["--working-dir", "project", "health"]);
     assert!(dir.join(".turboedit/profiles/db").is_dir());
+}
+
+#[test]
+fn cli_parity_subcommands_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let project = dir.join("project");
+    fs::create_dir(&project).unwrap();
+    let extra = dir.join("extra");
+    fs::create_dir(&extra).unwrap();
+
+    fs::write(project.join("alpha.txt"), "hello world\nfoo bar\n").unwrap();
+    fs::write(project.join("keep.rs"), "fn main() {}\n").unwrap();
+    fs::write(project.join("skip.rs"), "fn skip() {}\n").unwrap();
+    fs::write(project.join("big.log"), "x".repeat(200)).unwrap();
+    fs::write(extra.join("note.txt"), "foobar foo\n").unwrap();
+
+    // roots & list-tools annotations
+    let roots = cli(dir)
+        .args([
+            "--working-dir",
+            project.to_str().unwrap(),
+            "--root",
+            &format!("extra={}", extra.display()),
+            "roots",
+        ])
+        .output()
+        .unwrap();
+    assert!(roots.status.success(), "{roots:?}");
+    let roots_json: Value = serde_json::from_slice(&roots.stdout).unwrap();
+    assert_eq!(roots_json["roots"].as_array().unwrap().len(), 2);
+
+    let listed = success(
+        dir,
+        &["--working-dir", project.to_str().unwrap(), "list-tools"],
+    );
+    let tools = listed["tools"].as_array().unwrap();
+    assert!(!tools.is_empty());
+    assert!(tools.iter().all(|t| t["annotations"].is_object()));
+
+    // read-range
+    let range = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "read-range",
+            "alpha.txt",
+            "--start",
+            "6",
+            "--end",
+            "11",
+        ],
+    );
+    assert_eq!(range["data"]["content"], "world");
+
+    // list-files with --exclude, --file-type, --min-size, --max-size, --offset, --limit, --root
+    let filtered = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "--root",
+            &format!("extra={}", extra.display()),
+            "list-files",
+            "--file-type",
+            "rs",
+            "--exclude",
+            "skip.rs",
+            "--min-size",
+            "1",
+            "--max-size",
+            "100",
+            "--offset",
+            "0",
+            "--limit",
+            "5",
+            "--in-root",
+            "workspace",
+        ],
+    );
+    assert_eq!(filtered["data"]["files"], json!(["keep.rs"]));
+
+    let extra_files = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "--root",
+            &format!("extra={}", extra.display()),
+            "list-files",
+            "--in-root",
+            "extra",
+        ],
+    );
+    assert_eq!(extra_files["data"]["files"], json!(["@extra/note.txt"]));
+
+    // replace with --whole-word, --path, --in-root
+    let replaced = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "--root",
+            &format!("extra={}", extra.display()),
+            "replace",
+            "foo",
+            "baz",
+            "--whole-word",
+            "--path",
+            "*.txt",
+            "--in-root",
+            "extra",
+        ],
+    );
+    assert_eq!(replaced["data"]["total_replacements"], 1);
+    assert_eq!(
+        fs::read_to_string(extra.join("note.txt")).unwrap(),
+        "foobar baz\n"
+    );
+
+    // snapshot -> write -> diff-versions -> merge -> clear-history
+    let base = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "snapshot",
+            "alpha.txt",
+        ],
+    );
+    let base_hash = base["data"]["hash"].as_str().unwrap();
+    let updated = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "write",
+            "alpha.txt",
+            "--content",
+            "hello rust\nfoo bar\n",
+        ],
+    );
+    let updated_hash = updated["data"]["hash"].as_str().unwrap();
+    let diff = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "diff-versions",
+            "alpha.txt",
+            base_hash,
+            updated_hash,
+        ],
+    );
+    assert!(diff["data"]["diff"].as_str().unwrap().contains("rust"));
+
+    let merged = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "merge",
+            "alpha.txt",
+            "--base-hash",
+            base_hash,
+            "--content",
+            "hello world\nfoo baz\n",
+        ],
+    );
+    assert_eq!(merged["success"], true);
+    assert_eq!(
+        fs::read_to_string(project.join("alpha.txt")).unwrap(),
+        "hello rust\nfoo baz\n"
+    );
+
+    let cleared = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "clear-history",
+            "alpha.txt",
+        ],
+    );
+    assert_eq!(cleared["data"]["cleared"], true);
+
+    // patch create & patch apply
+    let patch_resp = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "patch",
+            "create",
+            "keep.rs",
+            "--content",
+            "fn main() {\n    println!(\"hi\");\n}\n",
+        ],
+    );
+    let patch_text = patch_resp["data"]["patch"].as_str().unwrap();
+    let patch_file = dir.join("keep.patch");
+    fs::write(&patch_file, patch_text).unwrap();
+    let applied = success(
+        dir,
+        &[
+            "--working-dir",
+            project.to_str().unwrap(),
+            "patch",
+            "apply",
+            "keep.rs",
+            "--patch-file",
+            patch_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(applied["success"], true);
+    assert!(
+        fs::read_to_string(project.join("keep.rs"))
+            .unwrap()
+            .contains("println!(\"hi\")")
+    );
 }

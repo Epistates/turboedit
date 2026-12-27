@@ -55,11 +55,20 @@ impl Family {
         let commands: Vec<_> = self.commands.iter().map(|&(cmd, _)| cmd).collect();
         properties.insert("command".into(), json!({"type":"string","enum":commands}));
         let mut tool = neutral::Tool::new(self.name, Value::Null);
+        let mut all_read_only = true;
+        let mut any_destructive = false;
+        let mut all_idempotent = true;
+        let mut any_open_world = false;
         for &(command, name) in self.commands {
             let handler = tools
                 .remove(name)
                 .ok_or_else(|| McpError::internal(format!("Missing handler {name}")))?;
             tool.output_schema = handler.output_schema.clone();
+            let ann = handler.annotations.as_ref();
+            all_read_only &= ann.and_then(|a| a.read_only_hint).unwrap_or(false);
+            any_destructive |= ann.and_then(|a| a.destructive_hint).unwrap_or(true);
+            all_idempotent &= ann.and_then(|a| a.idempotent_hint).unwrap_or(false);
+            any_open_world |= ann.and_then(|a| a.open_world_hint).unwrap_or(true);
             descriptions.push(format!(
                 "{command} — {}",
                 handler.description.as_deref().unwrap_or_default()
@@ -95,7 +104,37 @@ impl Family {
                     .entry(key.clone())
                     .or_insert_with(|| field.clone());
                 if shared != field {
-                    *shared = json!({"anyOf":[shared,field]});
+                    let mut branches = match &mut *shared {
+                        Value::Object(map)
+                            if map.len() == 1
+                                && matches!(map.get("anyOf"), Some(Value::Array(_))) =>
+                        {
+                            match map.remove("anyOf") {
+                                Some(Value::Array(arr)) => arr,
+                                _ => unreachable!(),
+                            }
+                        }
+                        other => vec![std::mem::take(other)],
+                    };
+                    let incoming = match field {
+                        Value::Object(map)
+                            if map.len() == 1
+                                && matches!(map.get("anyOf"), Some(Value::Array(_))) =>
+                        {
+                            map["anyOf"].as_array().unwrap().clone()
+                        }
+                        other => vec![other.clone()],
+                    };
+                    for candidate in incoming {
+                        if !branches.contains(&candidate) {
+                            branches.push(candidate);
+                        }
+                    }
+                    *shared = if branches.len() == 1 {
+                        branches.pop().unwrap()
+                    } else {
+                        json!({"anyOf": branches})
+                    };
                 }
             }
             fields.insert("command".into(), json!({"const":command}));
@@ -112,6 +151,15 @@ impl Family {
             }
         }
         tool.description = Some(descriptions.join("\n"));
+        if !self.commands.is_empty() {
+            tool.annotations = Some(
+                neutral::ToolAnnotations::new()
+                    .with_read_only(all_read_only)
+                    .with_destructive(any_destructive)
+                    .with_idempotent(all_idempotent)
+                    .with_open_world(any_open_world),
+            );
+        }
         tool.input_schema = json!({"type":"object", "properties":properties, "required":["command"],
             "additionalProperties":false, "oneOf":variants});
         if !defs.is_empty() {
@@ -247,5 +295,72 @@ mod tests {
             ["turboedit__add_root", "turboedit__exec", "turboedit__which"]
         );
         assert!(!dir.path().join(".turboedit").exists());
+    }
+
+    fn has_nested_any_of(value: &Value) -> bool {
+        let Some(branches) = value.get("anyOf").and_then(Value::as_array) else {
+            return false;
+        };
+        branches
+            .iter()
+            .any(|branch| branch.get("anyOf").is_some() || has_nested_any_of(branch))
+    }
+
+    #[tokio::test]
+    async fn family_annotations_are_aggregated_conservatively() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TurboEditServer::ephemeral_with_root_resolver(
+            turboedit_tools::RootResolver::single(dir.path()),
+        );
+        let grouped = server.catalog(false).await.unwrap();
+
+        for name in [
+            "turboedit__read",
+            "turboedit__find",
+            "turboedit__diff",
+            "turboedit__git_read",
+            "turboedit__workspace",
+            "turboedit__system",
+        ] {
+            let ann = grouped.tools[name].annotations.as_ref().expect(name);
+            assert_eq!(ann.read_only_hint, Some(true), "{name}");
+            assert_eq!(ann.destructive_hint, Some(false), "{name}");
+            assert_eq!(ann.idempotent_hint, Some(true), "{name}");
+            assert_eq!(ann.open_world_hint, Some(false), "{name}");
+        }
+
+        for name in [
+            "turboedit__bulk",
+            "turboedit__git_write",
+            "turboedit__write",
+            "turboedit__edit",
+        ] {
+            let ann = grouped.tools[name].annotations.as_ref().expect(name);
+            assert_eq!(ann.read_only_hint, Some(false), "{name}");
+            assert_eq!(ann.destructive_hint, Some(true), "{name}");
+            assert_eq!(ann.open_world_hint, Some(false), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grouped_tool_properties_have_no_nested_any_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TurboEditServer::ephemeral_with_root_resolver(
+            turboedit_tools::RootResolver::single(dir.path()),
+        );
+        let grouped = server.catalog(false).await.unwrap();
+
+        for family in FAMILIES {
+            let props = grouped.tools[family.name].input_schema["properties"]
+                .as_object()
+                .unwrap();
+            for (prop_name, schema) in props {
+                assert!(
+                    !has_nested_any_of(schema),
+                    "nested anyOf in {}.{prop_name}: {schema}",
+                    family.name
+                );
+            }
+        }
     }
 }

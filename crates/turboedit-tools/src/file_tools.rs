@@ -180,16 +180,35 @@ async fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
     })?;
 
     let write_result = async {
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions).await.map_err(Error::io)?;
-        }
         file.write_all(content).await.map_err(Error::io)?;
         file.flush().await.map_err(Error::io)?;
         file.sync_all().await.map_err(Error::io)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions).await.map_err(Error::io)?;
+        }
         drop(file);
         tokio::fs::rename(&temporary_path, path)
             .await
             .map_err(Error::io)?;
+        #[cfg(unix)]
+        match tokio::fs::File::open(parent).await {
+            Ok(dir) => {
+                if let Err(error) = dir.sync_all().await {
+                    warn!(
+                        dir = %parent.display(),
+                        error = %error,
+                        "Failed to sync parent directory after atomic rename"
+                    );
+                }
+            }
+            Err(error) => {
+                warn!(
+                    dir = %parent.display(),
+                    error = %error,
+                    "Failed to open parent directory to sync after atomic rename"
+                );
+            }
+        }
         Ok::<(), Error>(())
     }
     .await;
@@ -739,9 +758,13 @@ impl FileTools {
     /// Read file contents with rate limiting and size checks
     #[instrument(skip(self), fields(path = %path))]
     pub async fn read_file(&self, path: &str) -> Result<String> {
+        self.check_rate_limit().await?;
+        self.read_file_unchecked(path).await
+    }
+
+    async fn read_file_unchecked(&self, path: &str) -> Result<String> {
         let guard = get_metrics().map(|m| m.operation_start("read_file"));
 
-        self.check_rate_limit().await?;
         let resolved = self.resolve_path(path)?;
 
         if !resolved.exists() {
@@ -776,11 +799,16 @@ impl FileTools {
     #[instrument(skip(self, content), fields(path = %path, content_len = content.len()))]
     pub async fn write_file(&self, path: &str, content: &str) -> Result<()> {
         self.roots.require_write()?;
+        self.check_rate_limit().await?;
+        self.write_file_unchecked(path, content).await
+    }
+
+    async fn write_file_unchecked(&self, path: &str, content: &str) -> Result<()> {
+        self.roots.require_write()?;
         let guard = get_metrics().map(|m| m.operation_start("write_file"));
         self.check_write_size(content.len())?;
         let content_len = content.len() as u64;
 
-        self.check_rate_limit().await?;
         let resolved = self.resolve_path(path)?;
 
         if let Some(parent) = resolved.parent()
@@ -838,9 +866,23 @@ impl FileTools {
         if !dry_run {
             self.roots.require_write()?;
         }
+        self.check_rate_limit().await?;
+        self.edit_file_unchecked(path, edits, expected_hash, dry_run)
+            .await
+    }
+
+    async fn edit_file_unchecked(
+        &self,
+        path: &str,
+        edits: &str,
+        expected_hash: Option<&str>,
+        dry_run: bool,
+    ) -> Result<EditResult> {
+        if !dry_run {
+            self.roots.require_write()?;
+        }
         let guard = get_metrics().map(|m| m.operation_start("edit_file"));
 
-        self.check_rate_limit().await?;
         let resolved = self.resolve_path(path)?;
         self.check_file_size(&resolved).await?;
         let current_content = match tokio::fs::read_to_string(&resolved).await {
@@ -914,10 +956,13 @@ impl FileTools {
 
         // Record edit metrics
         if let Some(metrics) = get_metrics() {
-            // Use blocks_applied to estimate successful matches
-            // We can't distinguish fuzzy vs exact without additional tracking in EditResult
-            let applied = result.blocks_applied as u64;
-            metrics.record_edit(blocks.len() as u64, 0, applied);
+            let exact_count = result
+                .match_strategies
+                .iter()
+                .filter(|strategy| matches!(strategy, turboedit_core::MatchStrategy::Exact))
+                .count() as u64;
+            let fallback_count = (result.match_strategies.len() as u64).saturating_sub(exact_count);
+            metrics.record_edit(blocks.len() as u64, fallback_count, exact_count);
         }
 
         self.check_write_size(new_content.len())?;
@@ -957,9 +1002,24 @@ impl FileTools {
         if !dry_run {
             self.roots.require_write()?;
         }
+        self.check_rate_limit().await?;
+        self.insert_lines_unchecked(path, line, content, expected_hash, dry_run)
+            .await
+    }
+
+    async fn insert_lines_unchecked(
+        &self,
+        path: &str,
+        line: usize,
+        content: &str,
+        expected_hash: Option<&str>,
+        dry_run: bool,
+    ) -> Result<EditResult> {
+        if !dry_run {
+            self.roots.require_write()?;
+        }
         let guard = get_metrics().map(|m| m.operation_start("insert_lines"));
 
-        self.check_rate_limit().await?;
         let resolved = self.resolve_path(path)?;
         self.check_file_size(&resolved).await?;
         let current_content = match tokio::fs::read_to_string(&resolved).await {
@@ -1042,6 +1102,11 @@ impl FileTools {
     pub async fn delete_file(&self, path: &str) -> Result<DeleteResult> {
         self.roots.require_write()?;
         self.check_rate_limit().await?;
+        self.delete_file_unchecked(path).await
+    }
+
+    async fn delete_file_unchecked(&self, path: &str) -> Result<DeleteResult> {
+        self.roots.require_write()?;
         let resolved = self.resolve_entry_path(path)?;
 
         match tokio::fs::symlink_metadata(&resolved).await {
@@ -1240,10 +1305,15 @@ impl FileTools {
     #[instrument(skip(self), fields(path = %path))]
     pub async fn snapshot(&self, path: &str, message: Option<String>) -> Result<String> {
         self.roots.require_write()?;
+        self.check_rate_limit().await?;
+        self.snapshot_unchecked(path, message).await
+    }
+
+    async fn snapshot_unchecked(&self, path: &str, message: Option<String>) -> Result<String> {
+        self.roots.require_write()?;
         let guard = get_metrics().map(|m| m.operation_start("snapshot"));
 
-        self.check_rate_limit().await?;
-        let content = self.read_file(path).await?;
+        let content = self.read_file_unchecked(path).await?;
         let content_size = content.len() as u64;
         let storage_key = self.storage_key(path)?;
 
@@ -1368,9 +1438,13 @@ impl FileTools {
     #[instrument(skip(self), fields(path = %path, hash = %hash))]
     pub async fn rollback(&self, path: &str, hash: &str) -> Result<()> {
         self.roots.require_write()?;
-        let guard = get_metrics().map(|m| m.operation_start("rollback"));
-
         self.check_rate_limit().await?;
+        self.rollback_unchecked(path, hash).await
+    }
+
+    async fn rollback_unchecked(&self, path: &str, hash: &str) -> Result<()> {
+        self.roots.require_write()?;
+        let guard = get_metrics().map(|m| m.operation_start("rollback"));
 
         let content = match self.load_snapshot_content(path, hash).await {
             Ok(content) => content,
@@ -1382,7 +1456,7 @@ impl FileTools {
             }
         };
 
-        let result = self.write_file(path, &content).await;
+        let result = self.write_file_unchecked(path, &content).await;
         if result.is_ok() {
             if let Some(metrics) = get_metrics() {
                 metrics.record_snapshot_restored();
@@ -1521,10 +1595,11 @@ impl FileTools {
             )));
         }
 
+        self.check_rate_limit().await?;
         let mut results = Vec::with_capacity(paths.len());
 
         for path in paths {
-            let result = match self.read_file(&path).await {
+            let result = match self.read_file_unchecked(&path).await {
                 Ok(content) => {
                     let hash = compute_hash(&content);
                     BatchReadResult {
@@ -1550,12 +1625,15 @@ impl FileTools {
         Ok(BatchReadResponse { results, summary })
     }
 
-    /// Perform multiple edit/write/delete operations in a batch
+    /// Perform multiple edit/insert/write/delete operations in a batch
     pub async fn batch_edit(&self, operations: Vec<BatchEditOp>) -> Result<BatchEditResponse> {
-        if operations
-            .iter()
-            .any(|op| !matches!(op, BatchEditOp::Edit { dry_run: true, .. }))
-        {
+        if operations.iter().any(|op| {
+            !matches!(
+                op,
+                BatchEditOp::Edit { dry_run: true, .. }
+                    | BatchEditOp::InsertLines { dry_run: true, .. }
+            )
+        }) {
             self.roots.require_write()?;
         }
         if operations.len() > self.config.max_batch_files {
@@ -1566,6 +1644,7 @@ impl FileTools {
             )));
         }
 
+        self.check_rate_limit().await?;
         let mut results = Vec::with_capacity(operations.len());
 
         for (idx, op) in operations.into_iter().enumerate() {
@@ -1577,7 +1656,7 @@ impl FileTools {
                     dry_run,
                 } => {
                     match self
-                        .edit_file(&path, &edits, expected_hash.as_deref(), dry_run)
+                        .edit_file_unchecked(&path, &edits, expected_hash.as_deref(), dry_run)
                         .await
                     {
                         Ok(edit_result) => BatchEditResult {
@@ -1598,8 +1677,41 @@ impl FileTools {
                         },
                     }
                 }
+                BatchEditOp::InsertLines {
+                    path,
+                    line,
+                    content,
+                    expected_hash,
+                    dry_run,
+                } => match self
+                    .insert_lines_unchecked(
+                        &path,
+                        line,
+                        &content,
+                        expected_hash.as_deref(),
+                        dry_run,
+                    )
+                    .await
+                {
+                    Ok(edit_result) => BatchEditResult {
+                        operation_index: idx,
+                        success: true,
+                        path: path.clone(),
+                        operation_type: "insert_lines".to_string(),
+                        error: None,
+                        edit_result: Some(edit_result),
+                    },
+                    Err(e) => BatchEditResult {
+                        operation_index: idx,
+                        success: false,
+                        path: path.clone(),
+                        operation_type: "insert_lines".to_string(),
+                        error: Some(e.to_string()),
+                        edit_result: None,
+                    },
+                },
                 BatchEditOp::Write { path, content } => {
-                    match self.write_file(&path, &content).await {
+                    match self.write_file_unchecked(&path, &content).await {
                         Ok(_) => BatchEditResult {
                             operation_index: idx,
                             success: true,
@@ -1618,7 +1730,7 @@ impl FileTools {
                         },
                     }
                 }
-                BatchEditOp::Delete { path } => match self.delete_file(&path).await {
+                BatchEditOp::Delete { path } => match self.delete_file_unchecked(&path).await {
                     Ok(_) => BatchEditResult {
                         operation_index: idx,
                         success: true,
@@ -1712,50 +1824,12 @@ impl FileTools {
 
     /// Search for a pattern in a file using SIMD-accelerated stringzilla
     pub async fn find_in_file(&self, path: &str, pattern: &str) -> Result<Vec<SearchMatch>> {
-        use stringzilla::stringzilla::StringZillableBinary;
-
         if pattern.is_empty() {
             return Ok(Vec::new());
         }
 
         let content = self.read_file(path).await?;
-
-        if content.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut matches = Vec::new();
-        let mut offset = 0;
-
-        while offset < content.len() {
-            if let Some(pos) = content[offset..].sz_find(pattern) {
-                let absolute_pos = offset + pos;
-
-                let line = content[..absolute_pos].matches('\n').count() + 1;
-                let line_start = content[..absolute_pos]
-                    .rfind('\n')
-                    .map(|p| p + 1)
-                    .unwrap_or(0);
-                let column = content[line_start..absolute_pos].chars().count() + 1;
-
-                let context_start = absolute_pos.saturating_sub(50);
-                let context_end = (absolute_pos + pattern.len() + 50).min(content.len());
-                let context = utf8_snippet(&content, context_start, context_end);
-
-                matches.push(SearchMatch {
-                    line,
-                    column,
-                    byte_offset: absolute_pos,
-                    context,
-                });
-
-                offset = absolute_pos + pattern.len();
-            } else {
-                break;
-            }
-        }
-
-        Ok(matches)
+        Ok(find_matches_in_content(&content, pattern))
     }
 
     /// Search for pattern across multiple files in a directory
@@ -1766,8 +1840,6 @@ impl FileTools {
         glob_pattern: Option<String>,
         max_depth: Option<usize>,
     ) -> Result<Vec<FileSearchResult>> {
-        use stringzilla::stringzilla::StringZillableBinary;
-
         if pattern.is_empty() {
             return Ok(Vec::new());
         }
@@ -1832,38 +1904,7 @@ impl FileTools {
 
             match tokio::fs::read_to_string(full_path).await {
                 Ok(content) => {
-                    let mut matches = Vec::new();
-                    let mut offset = 0;
-
-                    while offset < content.len() {
-                        if let Some(pos) = content[offset..].sz_find(pattern) {
-                            let absolute_pos = offset + pos;
-
-                            let line = content[..absolute_pos].matches('\n').count() + 1;
-                            let line_start = content[..absolute_pos]
-                                .rfind('\n')
-                                .map(|p| p + 1)
-                                .unwrap_or(0);
-                            let column = content[line_start..absolute_pos].chars().count() + 1;
-
-                            let context_start = absolute_pos.saturating_sub(50);
-                            let context_end =
-                                (absolute_pos + pattern.len() + 50).min(content.len());
-                            let context = utf8_snippet(&content, context_start, context_end);
-
-                            matches.push(SearchMatch {
-                                line,
-                                column,
-                                byte_offset: absolute_pos,
-                                context,
-                            });
-
-                            offset = absolute_pos + pattern.len();
-                        } else {
-                            break;
-                        }
-                    }
-
+                    let matches = find_matches_in_content(&content, pattern);
                     if !matches.is_empty() {
                         results.push(FileSearchResult {
                             path: relative_path,
@@ -1875,6 +1916,7 @@ impl FileTools {
             }
         }
 
+        results.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(results)
     }
 
@@ -2006,9 +2048,30 @@ impl FileTools {
 
             while let Some(entry) = read_dir.next_entry().await.map_err(Error::io)? {
                 let entry_path = entry.path();
+                let Ok(metadata) = tokio::fs::symlink_metadata(&entry_path).await else {
+                    continue;
+                };
                 let Some(relative_path) = entry_path.to_str() else {
                     continue;
                 };
+
+                // Do not follow symlinks while recursing so internal directory
+                // cycles cannot loop and entries stay bounded to the root.
+                if metadata.file_type().is_symlink() {
+                    let Ok(target) = self.resolve_path(relative_path) else {
+                        continue;
+                    };
+                    let Some(entry_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let is_dir = target.is_dir();
+                    children.push(TreeNode {
+                        name: entry_name.to_string(),
+                        is_file: !is_dir,
+                        children: if is_dir { Some(vec![]) } else { None },
+                    });
+                    continue;
+                }
 
                 if let Ok(child) = self
                     .build_tree_recursive(relative_path, current_depth + 1, max_depth)
@@ -2166,10 +2229,13 @@ impl FileTools {
             )));
         }
 
+        self.check_rate_limit().await?;
         let mut file_hashes = Vec::new();
 
         for file_path in &files {
-            let hash = self.snapshot(file_path, Some(message.clone())).await?;
+            let hash = self
+                .snapshot_unchecked(file_path, Some(message.clone()))
+                .await?;
             file_hashes.push((file_path.clone(), hash));
         }
 
@@ -2225,11 +2291,12 @@ impl FileTools {
             ));
         };
 
+        self.check_rate_limit().await?;
         let mut restored = Vec::new();
         let mut errors = Vec::new();
 
         for (file_path, file_hash) in files {
-            match self.rollback(&file_path, &file_hash).await {
+            match self.rollback_unchecked(&file_path, &file_hash).await {
                 Ok(_) => restored.push(file_path),
                 Err(e) => errors.push(format!("{}: {}", file_path, e)),
             }
@@ -2370,18 +2437,21 @@ impl FileTools {
         } else {
             let walker = WalkDir::new(&base_path)
                 .max_depth(max_depth)
-                .follow_links(false);
-            for entry in walker.into_iter().flatten() {
-                if entry.file_type().is_file()
-                    && (opts.include_hidden
-                        || !entry.file_name().to_string_lossy().starts_with('.'))
-                {
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    opts.include_hidden
+                        || e.depth() == 0
+                        || !e.file_name().to_string_lossy().starts_with('.')
+                });
+            for entry in walker.flatten() {
+                if entry.file_type().is_file() {
                     collect(entry.path())?;
                 }
             }
         }
+        files.sort_unstable();
         if opts.offset > 0 || opts.limit.is_some() {
-            files.sort_unstable();
             files = files
                 .into_iter()
                 .skip(opts.offset)
@@ -2461,10 +2531,11 @@ impl FileTools {
             all_files.truncate(max_files);
         }
 
+        self.check_rate_limit().await?;
         for file_path in all_files {
             files_scanned += 1;
 
-            let content = match self.read_file(&file_path).await {
+            let content = match self.read_file_unchecked(&file_path).await {
                 Ok(c) => c,
                 Err(e) => {
                     errors.push(format!("{}: Failed to read - {}", file_path, e));
@@ -2498,7 +2569,7 @@ impl FileTools {
                 let new_hash = compute_hash(&new_content);
 
                 if !opts.dry_run
-                    && let Err(e) = self.write_file(&file_path, &new_content).await
+                    && let Err(e) = self.write_file_unchecked(&file_path, &new_content).await
                 {
                     errors.push(format!("{}: Failed to write - {}", file_path, e));
                     continue;
@@ -2756,9 +2827,12 @@ impl FileTools {
         &self,
         root: Option<&str>,
     ) -> Result<DuplicateFilesResult> {
-        let all_files = self.list_files_recursive_for_root(root, None, None).await?;
-        let mut hash_map: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+        use tokio::io::AsyncReadExt;
 
+        let all_files = self.list_files_recursive_for_root(root, None, None).await?;
+
+        // Phase 1: Group candidate files by size; skip unique sizes without reading content.
+        let mut size_groups: HashMap<u64, Vec<(String, PathBuf)>> = HashMap::new();
         for file_path in all_files {
             let resolved = self.resolve_path(&file_path)?;
 
@@ -2769,15 +2843,51 @@ impl FileTools {
                 continue;
             }
 
-            if let Ok(content) = tokio::fs::read(&resolved).await {
-                let hash = blake3::hash(&content);
-                let hash_str = hash.to_hex().to_string();
-                let size = content.len() as u64;
+            size_groups
+                .entry(metadata.len())
+                .or_default()
+                .push((file_path, resolved));
+        }
 
-                hash_map
-                    .entry(hash_str)
-                    .or_default()
-                    .push((file_path, size));
+        // Phase 2: Stream-hash only size-collision groups with a bounded chunk buffer.
+        let mut hash_map: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+        const HASH_CHUNK_SIZE: usize = 64 * 1024;
+        let mut buffer = vec![0u8; HASH_CHUNK_SIZE];
+
+        for (_size, candidates) in size_groups {
+            if candidates.len() < 2 {
+                continue;
+            }
+
+            for (file_path, resolved) in candidates {
+                let Ok(mut file) = tokio::fs::File::open(&resolved).await else {
+                    continue;
+                };
+                let mut hasher = blake3::Hasher::new();
+                let mut total_read = 0u64;
+                let mut failed = false;
+
+                loop {
+                    match file.read(&mut buffer).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total_read = total_read.saturating_add(n as u64);
+                            hasher.update(&buffer[..n]);
+                        }
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !failed {
+                    let hash_str = hasher.finalize().to_hex().to_string();
+                    hash_map
+                        .entry(hash_str)
+                        .or_default()
+                        .push((file_path, total_read));
+                }
             }
         }
 
@@ -3161,6 +3271,7 @@ impl FileTools {
         let target_end = end_line.unwrap_or(usize::MAX);
         let max_result_bytes = self.config.max_file_size;
         let mut result_bytes = 0u64;
+        let mut has_more = false;
 
         // Track byte position manually to avoid stream_position() calls and potential errors
         let mut byte_pos = 0u64;
@@ -3170,6 +3281,11 @@ impl FileTools {
             match reader.read_line(&mut line_buf).await {
                 Ok(0) => break, // EOF
                 Ok(bytes_read) => {
+                    if current_line > target_end {
+                        has_more = true;
+                        break;
+                    }
+
                     if current_line >= start_line && current_line <= target_end {
                         if !found_start {
                             found_start = true;
@@ -3189,11 +3305,6 @@ impl FileTools {
                     }
 
                     byte_pos += bytes_read as u64;
-
-                    if current_line > target_end {
-                        break;
-                    }
-
                     current_line += 1;
                 }
                 Err(e) => return Err(Error::io(e)),
@@ -3201,14 +3312,13 @@ impl FileTools {
         }
 
         let content = result_lines.join("");
-        let total_lines = current_line - 1;
 
         Ok(PartialReadResult {
             content,
             start_byte,
             end_byte,
             total_size: file_size,
-            truncated: end_line.is_some_and(|el| el < total_lines),
+            truncated: has_more,
         })
     }
 
@@ -3249,8 +3359,9 @@ impl FileTools {
         const CHUNK_SIZE: u64 = 8192;
         let mut newline_positions = Vec::new();
         let mut pos = file_size;
+        let mut ends_with_newline: Option<bool> = None;
 
-        while pos > 0 && newline_positions.len() <= lines {
+        while pos > 0 {
             let chunk_start = pos.saturating_sub(CHUNK_SIZE);
             let chunk_len = (pos - chunk_start) as usize;
 
@@ -3260,22 +3371,41 @@ impl FileTools {
             let mut buffer = vec![0u8; chunk_len];
             file.read_exact(&mut buffer).await.map_err(Error::io)?;
 
+            let trailing_nl =
+                *ends_with_newline.get_or_insert_with(|| buffer.last() == Some(&b'\n'));
+            let needed = if trailing_nl {
+                lines.saturating_add(1)
+            } else {
+                lines
+            };
+
             // Find newlines in reverse order
             for (i, &byte) in buffer.iter().enumerate().rev() {
                 if byte == b'\n' {
                     newline_positions.push(chunk_start + i as u64);
-                    if newline_positions.len() > lines {
+                    if newline_positions.len() >= needed {
                         break;
                     }
                 }
             }
 
+            if newline_positions.len() >= needed {
+                break;
+            }
             pos = chunk_start;
         }
 
+        // If the file ends with `\n`, we need the (lines + 1)-th newline from the end;
+        // otherwise we need the lines-th newline from the end.
+        let boundary_index = if ends_with_newline.unwrap_or(false) {
+            lines
+        } else {
+            lines - 1
+        };
+
         // Determine start position (use safe indexing)
         let start_byte = newline_positions
-            .get(lines)
+            .get(boundary_index)
             .map(|&pos| pos + 1)
             .unwrap_or(0);
 
@@ -3465,13 +3595,23 @@ pub struct TreeNode {
     pub children: Option<Vec<TreeNode>>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, turbomcp::schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "lowercase")]
 #[serde(deny_unknown_fields)]
+#[schemars(crate = "turbomcp::schemars")]
 pub enum BatchEditOp {
     Edit {
         path: String,
         edits: String,
+        expected_hash: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    #[serde(rename = "insert_lines")]
+    InsertLines {
+        path: String,
+        line: usize,
+        content: String,
         expected_hash: Option<String>,
         #[serde(default)]
         dry_run: bool,
@@ -3763,6 +3903,52 @@ fn format_bytes(bytes: u64) -> String {
     format!("{:.2} {}", size, UNITS[unit_index])
 }
 
+fn find_matches_in_content(content: &str, pattern: &str) -> Vec<SearchMatch> {
+    use stringzilla::stringzilla::StringZillableBinary;
+
+    if content.is_empty() || pattern.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    let mut offset = 0;
+    let mut scan_pos = 0;
+    let mut current_line = 1usize;
+    let mut current_column = 1usize;
+
+    while offset < content.len() {
+        let Some(pos) = content[offset..].sz_find(pattern) else {
+            break;
+        };
+        let absolute_pos = offset + pos;
+
+        for byte in content[scan_pos..absolute_pos].bytes() {
+            if byte == b'\n' {
+                current_line += 1;
+                current_column = 1;
+            } else if (byte & 0xC0) != 0x80 {
+                current_column += 1;
+            }
+        }
+        scan_pos = absolute_pos;
+
+        let context_start = absolute_pos.saturating_sub(50);
+        let context_end = (absolute_pos + pattern.len() + 50).min(content.len());
+        let context = utf8_snippet(content, context_start, context_end);
+
+        matches.push(SearchMatch {
+            line: current_line,
+            column: current_column,
+            byte_offset: absolute_pos,
+            context,
+        });
+
+        offset = absolute_pos + pattern.len();
+    }
+
+    matches
+}
+
 fn utf8_snippet(content: &str, start: usize, end: usize) -> String {
     let start = floor_char_boundary(content, start.min(content.len()));
     let end = ceil_char_boundary(content, end.min(content.len()));
@@ -3948,9 +4134,21 @@ mod tests {
             .permissions()
             .mode()
             & 0o777;
-        let database_mode = std::fs::metadata(db).unwrap().permissions().mode() & 0o777;
+        let database_mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+        let marker_mode = std::fs::metadata(db.parent().unwrap().join("roots.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let lock_mode = std::fs::metadata(db.parent().unwrap().parent().unwrap().join(".lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(directory_mode, 0o700);
         assert_eq!(database_mode, 0o600);
+        assert_eq!(marker_mode, 0o600);
+        assert_eq!(lock_mode, 0o600);
     }
 
     #[cfg(unix)]

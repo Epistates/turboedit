@@ -82,8 +82,19 @@ pub struct Cli {
     #[arg(long, global = true, default_value = "warn")]
     pub log_level: String,
 
+    /// Log format (text or json). Logs go to stderr.
+    #[arg(long, global = true, value_enum, default_value_t = LogFormat::Text, env = "TURBOEDIT_LOG_FORMAT")]
+    pub log_format: LogFormat,
+
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -127,6 +138,14 @@ pub enum Command {
         start: usize,
         #[arg(long)]
         end: Option<usize>,
+    },
+    /// Read byte range [start, end) from a file.
+    ReadRange {
+        path: String,
+        #[arg(long)]
+        start: u64,
+        #[arg(long)]
+        end: Option<u64>,
     },
     /// First N lines of a file.
     Head {
@@ -209,6 +228,28 @@ pub enum Command {
         max_depth: Option<usize>,
         #[arg(long)]
         include_hidden: bool,
+        /// Exclusion globs relative to the selected directory (repeatable).
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// File extension filters (repeatable, e.g. `--file-type rs`).
+        #[arg(long)]
+        file_type: Vec<String>,
+        /// Inclusive lower bound on file size in bytes.
+        #[arg(long)]
+        min_size: Option<u64>,
+        /// Inclusive upper bound on file size in bytes.
+        #[arg(long)]
+        max_size: Option<u64>,
+        /// Skip this many matching paths in lexical order.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Return at most this many matching paths in lexical order.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Select a configured root name, `.`, or an absolute path inside a root
+        /// (distinct from global `--root NAME=PATH`).
+        #[arg(long = "in-root", value_name = "ROOT")]
+        in_root: Option<String>,
     },
 
     // --- search ---
@@ -234,9 +275,39 @@ pub enum Command {
         regex: bool,
         #[arg(long)]
         case_insensitive: bool,
+        #[arg(long)]
+        whole_word: bool,
+        /// Glob patterns restricting files to search (repeatable).
+        #[arg(long)]
+        path: Vec<String>,
+        /// Select a configured root name, `.`, or an absolute path inside a root
+        /// (distinct from global `--root NAME=PATH`).
+        #[arg(long = "in-root", value_name = "ROOT")]
+        in_root: Option<String>,
     },
     /// Diff two files.
     Diff { path1: String, path2: String },
+    /// Diff two snapshot versions of a file.
+    DiffVersions {
+        path: String,
+        hash1: String,
+        hash2: String,
+    },
+    /// 3-way merge using a snapshot hash as base.
+    Merge {
+        path: String,
+        #[arg(long)]
+        base_hash: String,
+        /// Read their content from a file (or `-` for stdin).
+        #[arg(long)]
+        from_file: Option<String>,
+        /// Inline their content (overridden by --from-file).
+        #[arg(long)]
+        content: Option<String>,
+    },
+    /// Create or apply unified diff patches.
+    #[command(subcommand)]
+    Patch(PatchCommand),
     /// Semantic search: list functions/classes/structs in a file.
     Semantic { path: String },
 
@@ -251,6 +322,8 @@ pub enum Command {
     Rollback { path: String, hash: String },
     /// List snapshots for a file.
     Snapshots { path: String },
+    /// Clear snapshot history for a file.
+    ClearHistory { path: String },
     /// Workspace-wide snapshot.
     WorkspaceSnapshot {
         message: String,
@@ -309,8 +382,34 @@ pub enum Command {
     GetPolicy,
     /// Print working directory info.
     Cwd,
+    /// List configured filesystem roots.
+    Roots,
     /// Print all available tools as JSON.
     ListTools,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PatchCommand {
+    /// Create a unified diff patch comparing the current file with proposed content.
+    Create {
+        path: String,
+        /// Read proposed content from a file (or `-` for stdin).
+        #[arg(long)]
+        from_file: Option<String>,
+        /// Inline proposed content (overridden by --from-file).
+        #[arg(long)]
+        content: Option<String>,
+    },
+    /// Apply a unified diff patch to a file.
+    Apply {
+        path: String,
+        /// Read unified diff patch from a file (or `-` for stdin).
+        #[arg(long)]
+        patch_file: Option<String>,
+        /// Inline unified diff patch (overridden by --patch-file).
+        #[arg(long)]
+        patch: Option<String>,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -623,6 +722,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             serve_args,
             cli.legacy_tools,
             &cli.log_level,
+            cli.log_format,
         )
         .await
         {
@@ -635,7 +735,7 @@ pub async fn run(cli: Cli) -> ExitCode {
     }
 
     // Direct tool invocation — initialise logger to stderr and dispatch.
-    init_cli_logger(&cli.log_level);
+    init_cli_logger(&cli.log_level, cli.log_format);
 
     let command = match cli.command {
         Some(command) => command,
@@ -698,15 +798,26 @@ fn root_resolver_from_cli(cli: &Cli) -> std::result::Result<RootResolver, String
     })
 }
 
-fn init_cli_logger(level: &str) {
+fn init_cli_logger(level: &str, log_format: LogFormat) {
     use tracing_subscriber::{EnvFilter, fmt};
 
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("warn")));
-    let _ = fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
+    match log_format {
+        LogFormat::Text => {
+            let _ = fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+        LogFormat::Json => {
+            let _ = fmt()
+                .json()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+    }
 }
 
 async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::Value> {
@@ -719,6 +830,7 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
         // file ops
         C::Read { path } => tools.read_file(path).await,
         C::ReadLines { path, start, end } => tools.read_lines(path, start, end).await,
+        C::ReadRange { path, start, end } => tools.read_range(path, start, end).await,
         C::Head { path, lines } => tools.head(path, lines).await,
         C::Tail { path, lines } => tools.tail(path, lines).await,
         C::Write {
@@ -764,13 +876,32 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
             pattern,
             max_depth,
             include_hidden,
+            exclude,
+            file_type,
+            min_size,
+            max_size,
+            offset,
+            limit,
+            in_root,
         } => {
             let opts = ListFilesOptions {
                 max_depth,
                 include_hidden,
+                file_types: if file_type.is_empty() {
+                    None
+                } else {
+                    Some(file_type)
+                },
+                exclude,
+                min_size_bytes: min_size,
+                max_size_bytes: max_size,
+                offset,
+                limit,
                 ..Default::default()
             };
-            tools.list_files(pattern, Some(opts)).await
+            tools
+                .list_files_for_root(in_root.as_deref(), pattern, Some(opts))
+                .await
         }
 
         // search
@@ -791,24 +922,63 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
             dry_run,
             regex,
             case_insensitive,
+            whole_word,
+            path,
+            in_root,
         } => {
+            let defaults = FindAndReplaceOptions::default();
             let opts = FindAndReplaceOptions {
+                paths: if path.is_empty() {
+                    defaults.paths
+                } else {
+                    path
+                },
                 regex,
                 case_sensitive: !case_insensitive,
+                whole_word,
                 dry_run,
-                ..Default::default()
+                ..defaults
             };
             tools
-                .find_and_replace(pattern, replacement, Some(opts))
+                .find_and_replace_for_root(in_root.as_deref(), pattern, replacement, Some(opts))
                 .await
         }
         C::Diff { path1, path2 } => tools.diff_files(path1, path2).await,
+        C::DiffVersions { path, hash1, hash2 } => tools.diff_versions(path, hash1, hash2).await,
+        C::Merge {
+            path,
+            base_hash,
+            from_file,
+            content,
+        } => {
+            let body = read_text_input(from_file, content, "content")?;
+            tools.merge_file(path, base_hash, body).await
+        }
+        C::Patch(p) => match p {
+            PatchCommand::Create {
+                path,
+                from_file,
+                content,
+            } => {
+                let body = read_text_input(from_file, content, "content")?;
+                tools.create_patch(path, body).await
+            }
+            PatchCommand::Apply {
+                path,
+                patch_file,
+                patch,
+            } => {
+                let body = read_text_input(patch_file, patch, "patch")?;
+                tools.apply_patch(path, body).await
+            }
+        },
         C::Semantic { path } => tools.semantic_search(path).await,
 
         // snapshots
         C::Snapshot { path, message } => tools.snapshot(path, message).await,
         C::Rollback { path, hash } => tools.rollback(path, hash).await,
         C::Snapshots { path } => tools.list_snapshots(path).await,
+        C::ClearHistory { path } => tools.clear_history(path).await,
         C::WorkspaceSnapshot { message, filter } => {
             let f = if filter.is_empty() {
                 None
@@ -879,6 +1049,10 @@ async fn dispatch(tools: &McpTools, cmd: Command) -> ProtocolResult<serde_json::
         C::Health => tools.health_check().await,
         C::GetPolicy => tools.get_policy().await,
         C::Cwd => tools.get_working_dir().await,
+        C::Roots => Ok(serde_json::json!({
+            "roots": tools.list_roots(),
+            "path_syntax": "@root_name/relative/path",
+        })),
         C::ListTools => unreachable!("ListTools is handled before tool dispatch"),
     }
 }
@@ -1022,6 +1196,31 @@ async fn list_tools_json(working_dir: &std::path::Path) -> ProtocolResult<serde_
     list_tools_json_with_roots(RootResolver::single(working_dir), true).await
 }
 
+fn tool_annotations_json(
+    annotations: Option<&turbomcp::prelude::neutral::ToolAnnotations>,
+) -> serde_json::Value {
+    let Some(a) = annotations else {
+        return serde_json::Value::Null;
+    };
+    let mut map = serde_json::Map::new();
+    if let Some(title) = &a.title {
+        map.insert("title".into(), serde_json::Value::String(title.clone()));
+    }
+    if let Some(v) = a.read_only_hint {
+        map.insert("readOnlyHint".into(), serde_json::Value::Bool(v));
+    }
+    if let Some(v) = a.destructive_hint {
+        map.insert("destructiveHint".into(), serde_json::Value::Bool(v));
+    }
+    if let Some(v) = a.idempotent_hint {
+        map.insert("idempotentHint".into(), serde_json::Value::Bool(v));
+    }
+    if let Some(v) = a.open_world_hint {
+        map.insert("openWorldHint".into(), serde_json::Value::Bool(v));
+    }
+    serde_json::Value::Object(map)
+}
+
 async fn list_tools_json_with_roots(
     roots: RootResolver,
     legacy: bool,
@@ -1046,6 +1245,7 @@ async fn list_tools_json_with_roots(
                 "description": tool.description,
                 "input_schema": tool.input_schema,
                 "output_schema": tool.output_schema,
+                "annotations": tool_annotations_json(tool.annotations.as_ref()),
             })
         })
         .collect();
@@ -1235,5 +1435,11 @@ mod tests {
                 serde_json::json!(["boolean", "null"])
             );
         }
+    }
+
+    #[test]
+    fn cli_definition_passes_clap_debug_assert() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
     }
 }
