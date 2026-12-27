@@ -6,8 +6,20 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Added
 
+- Added `turboedit-workspace` for macOS and Linux. It streams bytes from a
+  caller-provided CAS, checks BLAKE3 preconditions, preserves Unix permissions
+  and recovers interrupted commits by operation ID without MCP or SQLite.
+- Added atomic generation publication, pinned read views and cleanup that
+  respects active readers. Native file cloning falls back to streaming on
+  filesystems without copy-on-write support.
+- Added saved project profiles, server-enforced `read-only`, `read-write`
+  and `allow-all` access modes, and `mcp config` for Codex and JSON clients.
+- Recursive file discovery supports exclusion globs, file size bounds and
+  lexically ordered pagination.
 - Explicit MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`,
   `idempotentHint`, `openWorldHint`) on all 65 operations, conservatively
   aggregated across the 19 grouped tool families and included as
@@ -45,6 +57,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Moved new snapshot databases to `~/.turboedit/profiles/db/` alongside
+  `config/`. Existing project-local history stays in place. Use `turboedit
+  cleanup` to preview stale databases for missing workspaces.
+- MCP discovery now groups 65 operations into 19 tools. Use `--legacy-tools`
+  with `serve` or `list-tools` for the individual tool names.
 - Dual-licensed first-party code under `MIT OR Apache-2.0` (Epistates, Inc.),
   packaging `LICENSE-MIT` and `LICENSE-APACHE` in all four crates.
 - Updated Rust MSRV and CI toolchain to `1.101`, added workspace
@@ -100,24 +117,6 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `tree` from following symlinks outside confinement or into directory cycles.
 - Normalized exec policy keys across path separators and case (and stripped
   Windows executable extensions on Windows).
-
-## [0.5.0] - 2026-12-12
-
-- Added `turboedit-workspace` for macOS and Linux. It streams bytes from a
-  caller-provided CAS, checks BLAKE3 preconditions, preserves Unix permissions
-  and recovers interrupted commits by operation ID without MCP or SQLite.
-- Added atomic generation publication, pinned read views and cleanup that
-  respects active readers. Native file cloning falls back to streaming on
-  filesystems without copy-on-write support.
-- Moved new snapshot databases to `~/.turboedit/profiles/db/` alongside
-  `config/`. Existing project-local history stays in place. Use `turboedit
-  cleanup` to preview stale databases for missing workspaces.
-- Added saved project profiles, server-enforced `read-only`, `read-write`
-  and `allow-all` access modes, and `mcp config` for Codex and JSON clients.
-- MCP discovery now groups 65 operations into 19 tools. Use `--legacy-tools`
-  with `serve` or `list-tools` for the individual tool names.
-- Recursive file discovery supports exclusion globs, file size bounds and
-  lexically ordered pagination.
 
 ## [0.4.0] - 2026-12-11
 
