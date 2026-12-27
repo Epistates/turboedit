@@ -101,12 +101,23 @@ fn check_file(path: &Path) -> Result<()> {
 fn registry_lock(base: &Path, create: bool) -> Result<File> {
     let path = base.join(".lock");
     check_file(&path)?;
-    let file = OpenOptions::new()
+    let mut options = OpenOptions::new();
+    options
         .read(true)
         .write(true)
         .create(create)
-        .truncate(false)
-        .open(path)?;
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     file.lock()?;
     Ok(file)
 }
@@ -151,12 +162,29 @@ pub(crate) fn open(
             "Refusing to adopt an unmarked snapshot directory".into(),
         ));
     }
-    match File::create_new(&marker) {
+    let mut marker_options = OpenOptions::new();
+    marker_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        marker_options.mode(0o600);
+    }
+    match marker_options.open(&marker) {
         Ok(mut file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             file.write_all(&identity)?;
             file.sync_all()?;
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+            }
             if fs::read(&marker)? != identity {
                 return Err(Error::Other("Snapshot root identity mismatch".into()));
             }
