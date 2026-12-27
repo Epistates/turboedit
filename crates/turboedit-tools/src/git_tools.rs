@@ -55,7 +55,8 @@ pub struct GitLogEntry {
 }
 
 /// Options for `git_diff`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, turbomcp::schemars::JsonSchema)]
+#[schemars(crate = "turbomcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub struct GitDiffOptions {
     /// Limit the diff to specific paths.
@@ -73,7 +74,8 @@ pub struct GitDiffOptions {
 }
 
 /// Options for `git_commit`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, turbomcp::schemars::JsonSchema)]
+#[schemars(crate = "turbomcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub struct GitCommitOptions {
     pub message: String,
@@ -89,7 +91,18 @@ pub struct GitCommitOptions {
     pub no_verify: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    Default,
+    turbomcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "turbomcp::schemars")]
 #[serde(rename_all = "lowercase")]
 pub enum GitResetMode {
     Soft,
@@ -99,7 +112,8 @@ pub enum GitResetMode {
 }
 
 /// Options for `git_reset`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, turbomcp::schemars::JsonSchema)]
+#[schemars(crate = "turbomcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub struct GitResetOptions {
     /// Target ref (default: HEAD).
@@ -114,7 +128,10 @@ pub struct GitResetOptions {
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, turbomcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "turbomcp::schemars")]
 #[serde(rename_all = "lowercase")]
 pub enum GitStashAction {
     Push,
@@ -124,7 +141,8 @@ pub enum GitStashAction {
     List,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, turbomcp::schemars::JsonSchema)]
+#[schemars(crate = "turbomcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub struct GitStashOptions {
     pub action: GitStashAction,
@@ -329,7 +347,11 @@ impl GitTools {
     /// List local & remote branches. Read-only.
     pub async fn branch_list(&self) -> Result<Vec<GitBranchInfo>> {
         let out = self
-            .run_git(&["branch", "-a", "--format=%(refname:short)\t%(HEAD)"])
+            .run_git(&[
+                "branch",
+                "-a",
+                "--format=%(refname)\t%(refname:short)\t%(HEAD)",
+            ])
             .await?;
         if !out.success {
             return Err(Error::Other(format!(
@@ -339,14 +361,15 @@ impl GitTools {
         }
         let mut branches = Vec::new();
         for line in out.stdout.lines() {
-            let mut parts = line.splitn(2, '\t');
+            let mut parts = line.splitn(3, '\t');
+            let full_ref = parts.next().unwrap_or("").trim();
             let name = parts.next().unwrap_or("").trim().to_string();
             if name.is_empty() {
                 continue;
             }
             let head_marker = parts.next().unwrap_or("").trim();
             branches.push(GitBranchInfo {
-                is_remote: name.starts_with("origin/") || name.contains("remotes/"),
+                is_remote: full_ref.starts_with("refs/remotes/"),
                 is_current: head_marker == "*",
                 name,
             });
@@ -358,6 +381,11 @@ impl GitTools {
     pub async fn blame(&self, path: String, line: Option<u32>) -> Result<GitOutput> {
         let mut args = vec!["blame".to_string()];
         if let Some(l) = line {
+            if l == 0 {
+                return Err(Error::InvalidInput {
+                    message: "line must be >= 1 (1-indexed)".into(),
+                });
+            }
             args.push(format!("-L{},{}", l, l));
         }
         args.push("--".into());
@@ -390,6 +418,11 @@ impl GitTools {
         ctx: Option<&CallToolContext>,
         opts: GitCommitOptions,
     ) -> Result<GitOutput> {
+        if opts.message.trim().is_empty() {
+            return Err(Error::InvalidInput {
+                message: "commit message must not be empty".into(),
+            });
+        }
         let mut args = vec!["commit".to_string()];
         if opts.all {
             args.push("-a".into());
@@ -703,6 +736,103 @@ mod tests {
                 .await
                 .unwrap();
             assert!(out.success && out.stdout.contains(".gitignore"), "{out:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_list_identifies_non_origin_remotes() {
+        if skip_if_no_git() {
+            return;
+        }
+        let (_d, tools) = init_repo().await;
+        assert!(
+            tools
+                .run_git(&["update-ref", "refs/remotes/upstream/main", "HEAD"])
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(
+            tools
+                .run_git(&["update-ref", "refs/remotes/fork/feature", "HEAD"])
+                .await
+                .unwrap()
+                .success
+        );
+        let branches = tools.branch_list().await.unwrap();
+        let upstream = branches
+            .iter()
+            .find(|b| b.name == "upstream/main")
+            .expect("upstream/main should be listed");
+        assert!(upstream.is_remote);
+        assert!(!upstream.is_current);
+
+        let fork = branches
+            .iter()
+            .find(|b| b.name == "fork/feature")
+            .expect("fork/feature should be listed");
+        assert!(fork.is_remote);
+
+        let local = branches
+            .iter()
+            .find(|b| b.is_current)
+            .expect("current local branch should be listed");
+        assert!(!local.is_remote);
+    }
+
+    #[tokio::test]
+    async fn blame_rejects_line_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PolicyConfig {
+            default: DefaultPolicy::Allow,
+            ..Default::default()
+        };
+        let tools = GitTools::new(dir.path(), Arc::new(PolicyEngine::new(cfg)));
+        let err = tools.blame("a.txt".into(), Some(0)).await.unwrap_err();
+        assert!(err.to_string().contains("line must be >= 1 (1-indexed)"));
+    }
+
+    #[tokio::test]
+    async fn commit_rejects_empty_or_whitespace_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PolicyConfig {
+            default: DefaultPolicy::Allow,
+            ..Default::default()
+        };
+        let tools = GitTools::new(dir.path(), Arc::new(PolicyEngine::new(cfg)));
+        for msg in ["", "   \n\t "] {
+            let err = tools
+                .commit(
+                    None,
+                    GitCommitOptions {
+                        message: msg.into(),
+                        all: false,
+                        amend: false,
+                        no_verify: false,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("commit message must not be empty"),
+                "unexpected error for {msg:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_option_types_generate_json_schemas() {
+        use turbomcp::schemars::schema_for;
+        let schemas = [
+            serde_json::to_value(schema_for!(GitDiffOptions)).unwrap(),
+            serde_json::to_value(schema_for!(GitCommitOptions)).unwrap(),
+            serde_json::to_value(schema_for!(GitResetMode)).unwrap(),
+            serde_json::to_value(schema_for!(GitResetOptions)).unwrap(),
+            serde_json::to_value(schema_for!(GitStashAction)).unwrap(),
+            serde_json::to_value(schema_for!(GitStashOptions)).unwrap(),
+        ];
+        for schema in schemas {
+            assert!(schema.is_object(), "schema must be an object: {schema}");
         }
     }
 }

@@ -335,22 +335,18 @@ impl McpTools {
         self.tools
             .check_write_size(content.len())
             .map_err(protocol_err)?;
-        let previous = match self.tools.read_file(&path).await {
-            Ok(content) => Some(content),
-            Err(Error::FileNotFound(_)) => None,
-            Err(e) => return Err(protocol_err(e)),
-        };
-        let previous_hash = previous.as_deref().map(compute_hash);
         let new_hash = compute_hash(&content);
-        let diff_preview = if dry_run {
-            previous
-                .as_deref()
-                .map(|old| diffy::create_patch(old, &content).to_string())
-        } else {
-            None
-        };
-
         if dry_run {
+            let previous = match self.tools.read_file(&path).await {
+                Ok(content) => Some(content),
+                Err(Error::FileNotFound(_)) => None,
+                Err(e) => return Err(protocol_err(e)),
+            };
+            let previous_hash = previous.as_deref().map(compute_hash);
+            let diff_preview = previous
+                .as_deref()
+                .map(|old| diffy::create_patch(old, &content).to_string());
+
             return wrap_response(
                 StandardResponse::success(
                     "write_file",
@@ -370,16 +366,24 @@ impl McpTools {
             );
         }
 
-        let (snapshot_hash, snapshot_error) = match previous.as_ref() {
-            Some(_) => match self
-                .tools
-                .snapshot(&path, Some("Before write_file overwrite".to_string()))
-                .await
-            {
-                Ok(hash) => (Some(hash), None),
-                Err(error) => (None, Some(error.to_string())),
+        // Snapshot directly so the overwrite happy path avoids a redundant read_file call.
+        let (overwritten_existing, previous_hash, snapshot_hash, snapshot_error) = match self
+            .tools
+            .snapshot(&path, Some("Before write_file overwrite".to_string()))
+            .await
+        {
+            Ok(hash) => (true, Some(hash.clone()), Some(hash), None),
+            Err(Error::FileNotFound(_)) => (false, None, None, None),
+            Err(error) => match self.tools.read_file(&path).await {
+                Ok(prev) => (
+                    true,
+                    Some(compute_hash(&prev)),
+                    None,
+                    Some(error.to_string()),
+                ),
+                Err(Error::FileNotFound(_)) => (false, None, None, None),
+                Err(read_err) => return Err(protocol_err(read_err)),
             },
-            None => (None, None),
         };
 
         match self.tools.write_file(&path, &content).await {
@@ -404,7 +408,7 @@ impl McpTools {
                         "hash": new_hash,
                         "bytes_written": content.len(),
                         "dry_run": false,
-                        "overwritten_existing": previous.is_some(),
+                        "overwritten_existing": overwritten_existing,
                         "previous_hash": previous_hash,
                         "snapshot_hash": snapshot_hash,
                         "snapshot_error": snapshot_error,

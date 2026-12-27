@@ -239,6 +239,11 @@ impl CommandTools {
         opts: ExecOptions,
     ) -> Result<ExecResult> {
         self.roots.require_processes()?;
+        if opts.timeout_secs == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "timeout_secs must be >= 1".into(),
+            });
+        }
         let cwd_str = opts.cwd.clone();
         let resolved_cwd = self.resolve_cwd(cwd_str.as_deref())?;
 
@@ -465,8 +470,8 @@ fn is_executable(p: &Path) -> bool {
     p.is_file()
 }
 
-/// Run common toolchain version checks. Failures are silently dropped — a
-/// missing rustc just means `rustc` isn't in the toolchains map.
+/// Run common toolchain version checks concurrently. Failures are silently
+/// dropped — a missing rustc just means `rustc` isn't in the toolchains map.
 async fn collect_toolchain_versions() -> HashMap<String, String> {
     let candidates = [
         ("rustc", &["--version"][..]),
@@ -480,34 +485,43 @@ async fn collect_toolchain_versions() -> HashMap<String, String> {
         ("git", &["--version"]),
         ("docker", &["--version"]),
     ];
-    let mut out = HashMap::new();
+    let mut set = tokio::task::JoinSet::new();
     for (bin, args) in candidates {
         if locate_in_path(bin).is_none() {
             continue;
         }
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            Command::new(bin)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        if let Ok(Ok(o)) = result
-            && o.status.success()
-        {
-            let line = String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !line.is_empty() {
-                out.insert(bin.to_string(), line);
+        set.spawn(async move {
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                Command::new(bin)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            if let Ok(Ok(o)) = result
+                && o.status.success()
+            {
+                let line = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !line.is_empty() {
+                    return Some((bin.to_string(), line));
+                }
             }
+            None
+        });
+    }
+    let mut out = HashMap::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((bin, version))) = res {
+            out.insert(bin, version);
         }
     }
     out
@@ -732,5 +746,41 @@ mod tests {
         assert!(status.is_none());
         assert_eq!(out, "ready");
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn exec_rejects_zero_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tools(dir.path());
+        let err = t
+            .exec(
+                None,
+                "echo".into(),
+                vec!["hi".into()],
+                ExecOptions {
+                    timeout_secs: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timeout_secs must be >= 1"));
+    }
+
+    #[tokio::test]
+    async fn env_info_collects_toolchains_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tools(dir.path());
+        let start = Instant::now();
+        let info = t.env_info().await;
+        assert!(!info.toolchains.is_empty() || locate_in_path("rustc").is_none());
+        if locate_in_path("rustc").is_some() {
+            assert!(info.toolchains.contains_key("rustc"));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "concurrent toolchain probes took too long: {:?}",
+            start.elapsed()
+        );
     }
 }
